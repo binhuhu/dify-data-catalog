@@ -3,11 +3,20 @@ settings:
   type: secret-input
   required: false
   label:
-    en_US: Optional Bearer API Token
-    zh_Hans: 可选只读接口鉴权令牌
+    en_US: Optional Read Bearer API Token
+    zh_Hans: 可选读接口鉴权令牌
   help:
-    en_US: If configured, HTTP requests to the Data Catalog Endpoint must include Authorization Bearer <token>.
-    zh_Hans: 可选：配置后 HTTP 请求须携带 Authorization Bearer <token>。
+    en_US: Optional. If configured, read HTTP requests must include Authorization Bearer <api_token> (or <write_api_token>). Leave empty for open internal read access.
+    zh_Hans: 可选：配置后读请求须携带 Authorization Bearer <api_token>（或 <write_api_token>）；留空则内网读请求免密。
+- name: write_api_token
+  type: secret-input
+  required: false
+  label:
+    en_US: Write & Delete Bearer API Token (Required for Mutations)
+    zh_Hans: 写删治理鉴权令牌（写入/删除必填）
+  help:
+    en_US: Required to enable HTTP write & delete endpoints (tables/upsert, rows/upsert, rows/delete, tables/delete, rollback, admin, and unique-guard CLAIM/RELEASE). Requests must send Authorization Bearer <write_api_token>.
+    zh_Hans: 开启 HTTP 写入与删除接口必填（建表、增改行、删行、删表、回滚、备份恢复及唯一键 CLAIM/RELEASE 均强制校验 Authorization Bearer <write_api_token>；未配置时写删请求默认拒绝）。
 endpoints:
 - path: /v1/status
   method: GET
@@ -15,6 +24,16 @@ endpoints:
     python:
       source: endpoints/catalog_api.py
 - path: /v1/tables
+  method: GET
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/tables/describe
+  method: GET
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/history
   method: GET
   extra:
     python:
@@ -30,6 +49,41 @@ endpoints:
     python:
       source: endpoints/catalog_api.py
 - path: /v1/query
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/tables/upsert
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/rows/upsert
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/rows/delete
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/tables/delete
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/rollback
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/unique-guard
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/admin
   method: POST
   extra:
     python:
