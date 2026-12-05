@@ -13,6 +13,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
+import itertools
 import json
 import re
 import threading
@@ -274,23 +275,80 @@ def validate_table_doc(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_ANON_SCOPE_SEQ = itertools.count(1)
+
+
+def _storage_scope(storage: Any) -> str:
+    """Derive a stable cache scope across per-request dify_plugin Storage wrappers while isolating mocks."""
+    tid = getattr(storage, "tenant_id", None)
+    if isinstance(tid, str) and tid.strip():
+        return f"tenant:{tid.strip()}"
+    session = getattr(storage, "session", None)
+    if session is not None:
+        stid = getattr(session, "tenant_id", None)
+        if isinstance(stid, str) and stid.strip():
+            return f"tenant:{stid.strip()}"
+        ctx = getattr(session, "context", None)
+        ctid = (
+            ctx.get("tenant_id")
+            if isinstance(ctx, dict)
+            else getattr(ctx, "tenant_id", None)
+        )
+        if isinstance(ctid, str) and ctid.strip():
+            return f"tenant:{ctid.strip()}"
+        if type(storage).__module__.startswith("dify_plugin"):
+            sid = str(getattr(session, "session_id", "") or "").strip()
+            reader = getattr(session, "reader", None)
+            if sid and reader is not None:
+                return f"daemon:{id(reader)}"
+            daemon_url = str(
+                getattr(session, "dify_plugin_daemon_url", "") or ""
+            ).strip()
+            if sid and daemon_url:
+                return f"daemon:{daemon_url}"
+    tok = getattr(storage, "_kv_scope_token", None)
+    if isinstance(tok, str) and tok:
+        return tok
+    tok = f"mem:{next(_ANON_SCOPE_SEQ)}"
+    try:
+        setattr(storage, "_kv_scope_token", tok)
+        return tok
+    except Exception:
+        return f"mem:{id(storage)}"
+
+
 class _CatalogCache:
     def __init__(
-        self, max_bytes: int = LRU_MAX_BYTES, pointer_ttl: float = POINTER_TTL_SECONDS
+        self,
+        max_bytes: int = LRU_MAX_BYTES,
+        pointer_ttl: float = POINTER_TTL_SECONDS,
+        *,
+        max_pointers: int = 256,
+        max_bundles_soft: int = 8,
     ) -> None:
         self._lock = threading.RLock()
         self._max_bytes = max_bytes
         self._pointer_ttl = pointer_ttl
+        self._max_pointers = max_pointers
+        self._max_bundles_soft = max_bundles_soft
+        self._tick = 0
         self._objects: OrderedDict[
-            str, tuple[dict[str, Any], dict[tuple[str, ...], dict[str, Any]], int]
+            str, tuple[dict[str, Any], dict[tuple[str, ...], dict[str, Any]], int, int]
         ] = OrderedDict()
-        self._bundles: OrderedDict[tuple[int, str], tuple[dict[str, Any], int]] = (
+        self._bundles: OrderedDict[tuple[str, str], tuple[dict[str, Any], int, int]] = (
             OrderedDict()
         )
-        self._pointers: dict[int, tuple[dict[str, Any] | None, float]] = {}
+        self._pointers: OrderedDict[
+            tuple[str, str], tuple[dict[str, Any] | None, float]
+        ] = OrderedDict()
         self._bytes = 0
+        self._bundle_bytes = 0
         self.object_hits = 0
         self.object_misses = 0
+        self.bundle_hits = 0
+        self.bundle_misses = 0
+        self.pointer_hits = 0
+        self.pointer_misses = 0
 
     def get_table(
         self, sha256: str
@@ -300,6 +358,8 @@ class _CatalogCache:
             if hit is None:
                 self.object_misses += 1
                 return None
+            self._tick += 1
+            self._objects[sha256] = (hit[0], hit[1], hit[2], self._tick)
             self._objects.move_to_end(sha256)
             self.object_hits += 1
             return deepcopy(hit[0]), hit[1]
@@ -314,62 +374,151 @@ class _CatalogCache:
                 prev = self._objects.pop(sha256, None)
                 if prev is not None:
                     self._bytes -= prev[2]
-                self._objects[sha256] = (deepcopy(doc), pk_index, size)
+                self._tick += 1
+                self._objects[sha256] = (deepcopy(doc), pk_index, size, self._tick)
                 self._bytes += size
                 self._evict()
         return pk_index
 
-    def get_bundle(self, sid: int, bundle_id: str) -> dict[str, Any] | None:
+    def remove_table(self, sha256: str) -> None:
         with self._lock:
-            hit = self._bundles.get((sid, bundle_id))
+            prev = self._objects.pop(sha256, None)
+            if prev is not None:
+                self._bytes -= prev[2]
+
+    def get_bundle(
+        self,
+        sid: str | int,
+        bundle_id: str,
+        *,
+        manifest_sha256: str | None = None,
+    ) -> dict[str, Any] | None:
+        skey = (str(sid), bundle_id)
+        with self._lock:
+            hit = self._bundles.get(skey)
             if hit is None:
+                self.bundle_misses += 1
                 return None
-            self._bundles.move_to_end((sid, bundle_id))
+            if manifest_sha256 and hit[0].get("bundle_sha256") != manifest_sha256:
+                self._bundles.pop(skey, None)
+                self._bytes -= hit[1]
+                self._bundle_bytes -= hit[1]
+                self.bundle_misses += 1
+                return None
+            self._tick += 1
+            self._bundles[skey] = (hit[0], hit[1], self._tick)
+            self._bundles.move_to_end(skey)
+            self.bundle_hits += 1
             return deepcopy(hit[0])
 
     def put_bundle(
-        self, sid: int, bundle_id: str, manifest: dict[str, Any], size: int
+        self, sid: str | int, bundle_id: str, manifest: dict[str, Any], size: int
     ) -> None:
         if size > self._max_bytes:
             return
+        skey = (str(sid), bundle_id)
         with self._lock:
-            prev = self._bundles.pop((sid, bundle_id), None)
+            prev = self._bundles.pop(skey, None)
             if prev is not None:
                 self._bytes -= prev[1]
-            self._bundles[(sid, bundle_id)] = (deepcopy(manifest), size)
+                self._bundle_bytes -= prev[1]
+            self._tick += 1
+            self._bundles[skey] = (deepcopy(manifest), size, self._tick)
             self._bytes += size
+            self._bundle_bytes += size
             self._evict()
 
-    def get_pointer(self, sid: int) -> tuple[bool, dict[str, Any] | None]:
-        now = time.monotonic()
+    def remove_bundle(self, sid: str | int, bundle_id: str) -> None:
+        skey = (str(sid), bundle_id)
         with self._lock:
-            hit = self._pointers.get(sid)
+            prev = self._bundles.pop(skey, None)
+            if prev is not None:
+                self._bytes -= prev[1]
+                self._bundle_bytes -= prev[1]
+
+    def _prune_pointers(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        expired = [k for k, (_, exp) in self._pointers.items() if ts >= exp]
+        for k in expired:
+            self._pointers.pop(k, None)
+        while len(self._pointers) > self._max_pointers:
+            self._pointers.popitem(last=False)
+
+    def get_pointer(
+        self, sid: str | int, channel: str = "STABLE"
+    ) -> tuple[bool, dict[str, Any] | None]:
+        now = time.monotonic()
+        pkey = (str(sid), channel)
+        with self._lock:
+            hit = self._pointers.get(pkey)
             if hit is None or now >= hit[1]:
+                if hit is not None:
+                    self._pointers.pop(pkey, None)
+                self.pointer_misses += 1
                 return False, None
+            self._pointers.move_to_end(pkey)
+            self.pointer_hits += 1
             return True, deepcopy(hit[0])
 
-    def set_pointer(self, sid: int, ptr: dict[str, Any] | None) -> None:
+    def set_pointer(
+        self, sid: str | int, ptr: dict[str, Any] | None, channel: str = "STABLE"
+    ) -> None:
+        now = time.monotonic()
+        pkey = (str(sid), channel)
         with self._lock:
-            self._pointers[sid] = (deepcopy(ptr), time.monotonic() + self._pointer_ttl)
+            self._prune_pointers(now)
+            self._pointers.pop(pkey, None)
+            self._pointers[pkey] = (deepcopy(ptr), now + self._pointer_ttl)
+            while len(self._pointers) > self._max_pointers:
+                self._pointers.popitem(last=False)
 
     def _evict(self) -> None:
+        self._prune_pointers()
         while self._bytes > self._max_bytes and (self._objects or self._bundles):
-            if self._objects:
-                _, (_, _, sz) = self._objects.popitem(last=False)
-                self._bytes -= sz
+            evict_bundle = False
+            if not self._objects:
+                evict_bundle = True
             elif self._bundles:
-                _, (_, sz) = self._bundles.popitem(last=False)
+                if len(self._bundles) > self._max_bundles_soft or self._bundle_bytes > (
+                    self._max_bytes // 4
+                ):
+                    evict_bundle = True
+                else:
+                    oldest_obj_tick = next(iter(self._objects.values()))[3]
+                    oldest_bnd_tick = next(iter(self._bundles.values()))[2]
+                    evict_bundle = oldest_bnd_tick < oldest_obj_tick
+            if evict_bundle:
+                _, (_, sz, _) = self._bundles.popitem(last=False)
+                self._bytes -= sz
+                self._bundle_bytes -= sz
+            else:
+                _, (_, _, sz, _) = self._objects.popitem(last=False)
                 self._bytes -= sz
 
     def stats(self) -> dict[str, int]:
         with self._lock:
+            self._prune_pointers()
             return {
                 "object_hits": self.object_hits,
                 "object_misses": self.object_misses,
+                "bundle_hits": self.bundle_hits,
+                "bundle_misses": self.bundle_misses,
+                "pointer_hits": self.pointer_hits,
+                "pointer_misses": self.pointer_misses,
                 "cached_tables": len(self._objects),
                 "cached_bundles": len(self._bundles),
+                "cached_pointers": len(self._pointers),
                 "cached_bytes": self._bytes,
             }
+
+    def clear(self) -> None:
+        with self._lock:
+            self._objects.clear()
+            self._bundles.clear()
+            self._pointers.clear()
+            self._bytes = 0
+            self._bundle_bytes = 0
+            self._tick = 0
 
 
 _PROCESS_CACHE = _CatalogCache()
@@ -388,7 +537,7 @@ class CatalogStore:
         )
         self.storage = storage
         self.cache = cache if cache is not None else _PROCESS_CACHE
-        self._sid = id(storage)
+        self._sid = _storage_scope(storage)
 
     def _kv_get_bytes(self, key: str) -> bytes | None:
         try:
@@ -480,13 +629,17 @@ class CatalogStore:
         self.cache.set_pointer(self._sid, ptr)
         return deepcopy(ptr) if isinstance(ptr, dict) else None
 
-    def get_bundle(self, bundle_id: str) -> dict[str, Any] | None:
+    def get_bundle(
+        self, bundle_id: str, *, expected_sha256: str | None = None
+    ) -> dict[str, Any] | None:
         _require(
             isinstance(bundle_id, str) and bool(BUNDLE_ID_RE.match(bundle_id)),
             "INVALID_BUNDLE_ID",
             f"Bad bundle_id {bundle_id!r}.",
         )
-        hit = self.cache.get_bundle(self._sid, bundle_id)
+        hit = self.cache.get_bundle(
+            self._sid, bundle_id, manifest_sha256=expected_sha256
+        )
         if hit is not None:
             return hit
         raw = self._kv_get_bytes(BUNDLE_PREFIX + bundle_id)
@@ -739,7 +892,12 @@ class CatalogStore:
             return {**res, "deleted_table": table_name}
 
     def rollback(
-        self, target_bundle_id: str, *, actor: str = "operator", reason: str = ""
+        self,
+        target_bundle_id: str,
+        *,
+        actor: str = "operator",
+        reason: str = "",
+        expected_seq: int | None = None,
     ) -> dict[str, Any]:
         aid = self._valid_actor(actor)
         with _WRITE_LOCK:
@@ -758,7 +916,16 @@ class CatalogStore:
                     status_code=409,
                 )
             cur = self.get_pointer(fresh=True)
-            next_seq = (int(cur["seq"]) if cur else 0) + 1
+            cur_seq = int(cur["seq"]) if cur else 0
+            if expected_seq is not None:
+                _require(
+                    cur_seq == expected_seq,
+                    "CATALOG_SEQ_STALE",
+                    f"Catalog is at seq {cur_seq}, expected {expected_seq}.",
+                    status_code=409,
+                    detail={"current_seq": cur_seq, "expected_seq": expected_seq},
+                )
+            next_seq = cur_seq + 1
             now = utc_now()
             ptr = {
                 "seq": next_seq,
@@ -809,7 +976,9 @@ class CatalogStore:
                 f"Catalog is empty; table {table_name!r} not found.",
                 status_code=404,
             )
-            manifest = self.get_bundle(ptr["bundle_id"])
+            manifest = self.get_bundle(
+                ptr["bundle_id"], expected_sha256=ptr.get("bundle_sha256")
+            )
             _require(
                 manifest is not None,
                 "BUNDLE_NOT_FOUND",
@@ -853,7 +1022,9 @@ class CatalogStore:
             ptr = self.get_pointer()
             if not ptr:
                 return {"bundle_id": None, "tables": []}
-            manifest = self.get_bundle(ptr["bundle_id"])
+            manifest = self.get_bundle(
+                ptr["bundle_id"], expected_sha256=ptr.get("bundle_sha256")
+            )
             if not manifest:
                 return {"bundle_id": None, "tables": []}
         out = []
@@ -870,7 +1041,13 @@ class CatalogStore:
             manifest = self.get_bundle(bundle_id)
         else:
             ptr = self.get_pointer(fresh=True)
-            manifest = self.get_bundle(ptr["bundle_id"]) if ptr else None
+            manifest = (
+                self.get_bundle(
+                    ptr["bundle_id"], expected_sha256=ptr.get("bundle_sha256")
+                )
+                if ptr
+                else None
+            )
         _require(
             manifest is not None,
             "BUNDLE_NOT_FOUND",
@@ -1017,16 +1194,16 @@ class CatalogStore:
                 "GC plan changed since preview; re-run gc_plan first.",
                 status_code=409,
             )
-            del_b = sum(
-                1
-                for bid in plan["reclaim_bundles"]
-                if self._kv_delete(BUNDLE_PREFIX + bid)
-            )
-            del_o = sum(
-                1
-                for sha in plan["reclaim_objects"]
-                if self._kv_delete(OBJ_PREFIX + sha)
-            )
+            del_b = 0
+            for bid in plan["reclaim_bundles"]:
+                if self._kv_delete(BUNDLE_PREFIX + bid):
+                    del_b += 1
+                self.cache.remove_bundle(self._sid, bid)
+            del_o = 0
+            for sha in plan["reclaim_objects"]:
+                if self._kv_delete(OBJ_PREFIX + sha):
+                    del_o += 1
+                self.cache.remove_table(sha)
             return {
                 "applied": True,
                 "deleted_bundles": del_b,

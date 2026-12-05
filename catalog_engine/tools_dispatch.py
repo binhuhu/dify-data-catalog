@@ -27,6 +27,7 @@ _ADMIN_WRITE_OPS = {
     "ROLLBACK",
     "IMPORT_SNAPSHOT",
     "GC_APPLY",
+    "PURGE_EXPIRED",
 }
 
 
@@ -213,6 +214,16 @@ def invoke_schema(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
 def invoke_unique_guard(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
     try:
         op = str(params.get("op") or "CHECK").strip().upper()
+        guard = IssueUniqueGuard(storage)
+        if op == "PURGE_EXPIRED":
+            raw_ns = params.get("namespace")
+            ns_opt = (
+                str(raw_ns).strip()
+                if raw_ns is not None and str(raw_ns).strip()
+                else None
+            )
+            lim = _parse_int(params.get("limit"), "limit", default=256) or 256
+            return guard.purge_expired(ns_opt, limit=lim)
         ns = str(params.get("namespace") or "issue").strip()
         raw_key = (
             params.get("unique_key_json")
@@ -227,10 +238,9 @@ def invoke_unique_guard(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
             ukey: Any = raw_key.strip()
         else:
             ukey = _parse_json(raw_key, "unique_key_json", allow_none=False)
-        guard = IssueUniqueGuard(storage)
         if op == "CHECK":
             return guard.check(ns, ukey)
-        if op == "CLAIM":
+        if op in ("CLAIM", "ACQUIRE"):
             ttl = (
                 _parse_int(
                     params.get("ttl_seconds"),
@@ -365,7 +375,10 @@ def invoke_admin(
                 "ROLLBACK requires payload_json.target_bundle_id.",
             )
             res = store.rollback(
-                tbid, actor=actor, reason=str(payload.get("reason") or "")
+                tbid,
+                actor=actor,
+                reason=str(payload.get("reason") or ""),
+                expected_seq=exp_seq,
             )
             return {"status": "SUCCEEDED", "status_code": 200, "result": res}
         if op == "EXPORT_SNAPSHOT":
@@ -406,6 +419,19 @@ def invoke_admin(
                 "status": "SUCCEEDED",
                 "status_code": 200,
                 "result": store.gc_apply(keep_bundles=keep, plan_sha256=plan_sha),
+            }
+        if op == "PURGE_EXPIRED":
+            raw_ns = payload.get("namespace")
+            ns_opt = (
+                str(raw_ns).strip()
+                if raw_ns is not None and str(raw_ns).strip()
+                else None
+            )
+            lim = _parse_int(payload.get("limit"), "limit", default=256) or 256
+            return {
+                "status": "SUCCEEDED",
+                "status_code": 200,
+                "result": IssueUniqueGuard(storage).purge_expired(ns_opt, limit=lim),
             }
         raise CatalogError("INVALID_ADMIN_OP", f"Unsupported catalog_admin op {op!r}.")
     except CatalogError as exc:
