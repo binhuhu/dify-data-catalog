@@ -1,0 +1,47 @@
+version: 1.0.0
+type: plugin
+author: brianhu
+name: data_catalog
+label:
+  en_US: Data Catalog Service
+  zh_Hans: 主数据关系表服务
+description:
+  en_US: >-
+    Zero-DB relational master-data & reference catalog service over Dify native storage (1 GiB):
+    stores scene intents, product-to-business-mode maps, mode-to-service-channel maps (e.g. M_P_Live_Chat),
+    capability catalogs, and issue identity rules with O(1) lookup, read-only SQLite JOIN queries,
+    isolated per-key uniqueness guard, HTTP REST Endpoint, atomic snapshots, and 1-second rollback.
+  zh_Hans: >-
+    零外部数据库、直跑 Dify 原生 1 GiB 持久化存储的主数据关系表服务 1.0.0：统一承接场景意图、品类业务模式、
+    业务模式服务渠道（如 M_P_Live_Chat）、能力字典、补充材料与 Issue 唯一性口径表，提供主键查询、内存只读
+    SQLite 关联查询、独立分键去重守卫、只读 REST Endpoint 服务、原子快照发布与 1 秒回滚，与 DMN 策略引擎彻底解耦。
+icon: icon.svg
+resource:
+  memory: 268435456
+  permission:
+    endpoint:
+      enabled: true
+    app:
+      enabled: false
+    storage:
+      enabled: true
+      size: 1073741824
+plugins:
+  tools:
+  - provider/data_catalog.yaml
+  endpoints:
+  - endpoints/catalog_api.yaml
+meta:
+  version: 0.0.1
+  arch:
+  - amd64
+  - arm64
+  runner:
+    language: python
+    version: '3.12'
+    entrypoint: main
+created_at: '2026-12-05T00:00:00Z'
+privacy: PRIVACY.md
+repo: https://github.com/binhuhu/dify_data_catalog
+tags:
+- utilities
