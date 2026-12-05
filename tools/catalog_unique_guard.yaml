@@ -35,21 +35,25 @@ parameters:
     label:
       en_US: RELEASE (Remove active claim)
       zh_Hans: RELEASE（释放唯一键）
+  - value: PURGE_EXPIRED
+    label:
+      en_US: PURGE_EXPIRED (Reclaim expired guard keys)
+      zh_Hans: PURGE_EXPIRED（清理已过期唯一键）
 - name: namespace
   type: string
-  required: true
+  required: false
   default: issue
   form: form
   label:
     en_US: Key namespace
     zh_Hans: 命名空间
   human_description:
-    en_US: Logical namespace isolating keys (e.g. issue, lost_item_issue).
-    zh_Hans: 隔离不同业务唯一键的命名空间（如 issue、lost_item_issue）。
+    en_US: Logical namespace isolating keys (e.g. issue, lost_item_issue). Leave empty in PURGE_EXPIRED to sweep all namespaces.
+    zh_Hans: 隔离不同业务唯一键的命名空间（如 issue、lost_item_issue）；PURGE_EXPIRED 时留空可清理全部命名空间。
   llm_description: Namespace string.
 - name: unique_key_json
   type: any
-  required: true
+  required: false
   form: llm
   label:
     en_US: Unique key JSON or string

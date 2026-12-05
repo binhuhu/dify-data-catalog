@@ -67,6 +67,10 @@ parameters:
     label:
       en_US: GC_APPLY (Execute Confirmed GC Plan)
       zh_Hans: GC_APPLY（执行已确认的 GC 计划）
+  - value: PURGE_EXPIRED
+    label:
+      en_US: PURGE_EXPIRED (Purge Expired Unique-Guard Keys)
+      zh_Hans: PURGE_EXPIRED（清理已过期的幂等守卫键）
 - name: actor_id
   type: string
   required: false
