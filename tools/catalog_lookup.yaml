@@ -1,0 +1,64 @@
+identity:
+  name: catalog_lookup
+  author: brianhu
+  label:
+    en_US: Catalog Lookup
+    zh_Hans: 主数据主键查询
+description:
+  human:
+    en_US: O(1) indexed primary-key lookup on any published relational table in brianhu/data_catalog (e.g. scene_intent, product_business_mode, mode_service_channel such as M_P_Live_Chat).
+    zh_Hans: 对 brianhu/data_catalog 中任意已发布关系表做 O(1) 主键精确查询（如场景意图、品类业务模式、业务模式服务渠道 M_P_Live_Chat 等）。
+  llm: Look up one exact record by primary key from a published data catalog table.
+parameters:
+- name: table
+  type: string
+  required: true
+  form: llm
+  label:
+    en_US: Table name
+    zh_Hans: 数据表名
+  human_description:
+    en_US: Published catalog table name (e.g. scene_intent, product_business_mode, mode_service_channel).
+    zh_Hans: 已发布的关系表名（如 scene_intent、product_business_mode、mode_service_channel）。
+  llm_description: Relational table name to query.
+- name: key_json
+  type: any
+  required: true
+  form: llm
+  label:
+    en_US: Primary key JSON
+    zh_Hans: 主键 JSON
+  human_description:
+    en_US: 'Primary key object matching the table primary_key columns (e.g. {"business_mode": "M", "role": "P", "channel_code": "M_P_Live_Chat"}).'
+    zh_Hans: '匹配该表 primary_key 列的主键对象（如 {"business_mode": "M", "role": "P", "channel_code": "M_P_Live_Chat"}）。'
+  llm_description: Primary key JSON object.
+- name: bundle_id
+  type: string
+  required: false
+  form: form
+  label:
+    en_US: Pinned snapshot bundle ID
+    zh_Hans: 钉定快照包号
+  human_description:
+    en_US: Optional immutable catalog bundle_id pin; leave empty to read latest STABLE snapshot.
+    zh_Hans: 可选不可变数据快照包号；留空读最新 STABLE 快照。
+  llm_description: Optional pinned bundle_id.
+output_schema:
+  type: object
+  properties:
+    results:
+      type: object
+    status:
+      type: string
+    found:
+      type: boolean
+    result_json:
+      type: string
+  required:
+  - results
+  - status
+  - found
+  - result_json
+extra:
+  python:
+    source: tools/catalog_lookup.py

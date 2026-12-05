@@ -1,0 +1,113 @@
+identity:
+  name: catalog_unique_guard
+  author: brianhu
+  label:
+    en_US: Issue Uniqueness Guard
+    zh_Hans: Issue 唯一性幂等守卫
+description:
+  human:
+    en_US: Isolated per-key runtime uniqueness & idempotency guard (e.g. Issue deduplication by order_id + scene_id + issue_type) with TTL expiration on Dify storage. Stored separately from master-data snapshots; provides single-process mutex + best-effort cross-pod idempotency.
+    zh_Hans: 独立分键运行时唯一性幂等守卫（如按 order_id + scene_id + issue_type 校验 Issue 唯一性并带 TTL 窗口），与主数据大表彻底隔离；单进程互斥、跨副本尽力幂等，未来接外部 PG/Redis 仅换底层 Adapter。
+  llm: Check, claim, or release a runtime unique key (such as an Issue deduplication key) with TTL expiration.
+parameters:
+- name: op
+  type: select
+  required: true
+  default: CHECK
+  form: form
+  label:
+    en_US: Guard operation
+    zh_Hans: 守卫操作
+  human_description:
+    en_US: CHECK tests if an active key exists; CLAIM atomically checks and registers the key with TTL (returns duplicate=true if active); RELEASE clears the key.
+    zh_Hans: CHECK 只查不写；CLAIM 校验并在未占时登记 TTL 窗口（已存在返回 duplicate=true）；RELEASE 释放占用。
+  llm_description: CHECK, CLAIM, or RELEASE.
+  options:
+  - value: CHECK
+    label:
+      en_US: CHECK (Read-only existence check)
+      zh_Hans: CHECK（只读查重）
+  - value: CLAIM
+    label:
+      en_US: CLAIM (Check & claim with TTL)
+      zh_Hans: CLAIM（查重并占位登记）
+  - value: RELEASE
+    label:
+      en_US: RELEASE (Remove active claim)
+      zh_Hans: RELEASE（释放唯一键）
+- name: namespace
+  type: string
+  required: true
+  default: issue
+  form: form
+  label:
+    en_US: Key namespace
+    zh_Hans: 命名空间
+  human_description:
+    en_US: Logical namespace isolating keys (e.g. issue, lost_item_issue).
+    zh_Hans: 隔离不同业务唯一键的命名空间（如 issue、lost_item_issue）。
+  llm_description: Namespace string.
+- name: unique_key_json
+  type: any
+  required: true
+  form: llm
+  label:
+    en_US: Unique key JSON or string
+    zh_Hans: 唯一键 JSON 或字符串
+  human_description:
+    en_US: 'Canonical uniqueness key object or string (e.g. {"order_id": "ORD-001", "scene_id": "M_P_04_01_01", "issue_type": "COMPLAINT"}).'
+    zh_Hans: '规范化唯一键对象或字符串（如 {"order_id": "ORD-001", "scene_id": "M_P_04_01_01", "issue_type": "COMPLAINT"}）。'
+  llm_description: Unique key object or string.
+- name: owner_id
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Owner / Issue ID (CLAIM)
+    zh_Hans: 归属单号 / Issue ID（CLAIM）
+  human_description:
+    en_US: Optional issue_id or ticket_id stored on CLAIM so duplicates can return the existing issue_id.
+    zh_Hans: 可选：CLAIM 时记录已创建的 issue_id / 工单号，撞重时直接回显原单号。
+  llm_description: Owner or issue_id stored with the claim.
+- name: ttl_seconds
+  type: number
+  required: false
+  default: 259200
+  form: form
+  label:
+    en_US: Dedup window TTL seconds
+    zh_Hans: 去重窗口秒数（默认 72h）
+  human_description:
+    en_US: Expiration window in seconds (default 259200 = 72 hours; max 365 days).
+    zh_Hans: 过期窗口秒数（默认 259200 = 72 小时，最长 365 天）。
+  llm_description: TTL in seconds.
+- name: metadata_json
+  type: any
+  required: false
+  form: llm
+  label:
+    en_US: Optional metadata JSON
+    zh_Hans: 可选附加元数据 JSON
+  human_description:
+    en_US: Optional small JSON metadata attached to the claim record (e.g. channel, scene_id).
+    zh_Hans: 可选附加 JSON 元数据（如渠道、场景号）。
+  llm_description: Optional metadata JSON object.
+output_schema:
+  type: object
+  properties:
+    results:
+      type: object
+    status:
+      type: string
+    duplicate:
+      type: boolean
+    result_json:
+      type: string
+  required:
+  - results
+  - status
+  - duplicate
+  - result_json
+extra:
+  python:
+    source: tools/catalog_unique_guard.py

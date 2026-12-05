@@ -1,0 +1,75 @@
+identity:
+  name: catalog_schema
+  author: brianhu
+  label:
+    en_US: Catalog Schema & Snapshot
+    zh_Hans: 主数据表结构与 DMN 引用快照
+description:
+  human:
+    en_US: List registered relational tables, inspect one table's columns/primary_key/unique_indexes, or export a lightweight read-only reference_snapshot directly consumable by brianhu/dmn_core 1.0.0.
+    zh_Hans: 列出所有已注册关系表、查看表结构与唯一索引，或导出一份轻量只读 reference_snapshot 直接交给 brianhu/dmn_core 1.0.0 做跨表引用校验。
+  llm: Inspect catalog table schemas or export a reference_snapshot for DMN cross-checking.
+parameters:
+- name: op
+  type: select
+  required: true
+  default: LIST_TABLES
+  form: form
+  label:
+    en_US: Schema operation
+    zh_Hans: 操作类型
+  human_description:
+    en_US: LIST_TABLES lists all tables; DESCRIBE_TABLE returns columns & keys; REFERENCE_SNAPSHOT exports capabilities & scenes for brianhu/dmn_core.
+    zh_Hans: LIST_TABLES 列出全部表；DESCRIBE_TABLE 查看列与主键定义；REFERENCE_SNAPSHOT 导出供 DMN 弱引用校验的快照。
+  llm_description: Schema operation.
+  options:
+  - value: LIST_TABLES
+    label:
+      en_US: LIST_TABLES
+      zh_Hans: LIST_TABLES（列出全部数据表）
+  - value: DESCRIBE_TABLE
+    label:
+      en_US: DESCRIBE_TABLE
+      zh_Hans: DESCRIBE_TABLE（查看单表结构）
+  - value: REFERENCE_SNAPSHOT
+    label:
+      en_US: REFERENCE_SNAPSHOT (For brianhu/dmn_core)
+      zh_Hans: REFERENCE_SNAPSHOT（导出 DMN 引用快照）
+- name: table
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Table name
+    zh_Hans: 数据表名
+  human_description:
+    en_US: Required only when op=DESCRIBE_TABLE.
+    zh_Hans: 仅 op=DESCRIBE_TABLE 时必填。
+  llm_description: Table name to describe.
+- name: bundle_id
+  type: string
+  required: false
+  form: form
+  label:
+    en_US: Pinned snapshot bundle ID
+    zh_Hans: 钉定快照包号
+  human_description:
+    en_US: Optional immutable bundle_id pin.
+    zh_Hans: 可选不可变数据快照包号。
+  llm_description: Optional pinned bundle_id.
+output_schema:
+  type: object
+  properties:
+    results:
+      type: object
+    status:
+      type: string
+    result_json:
+      type: string
+  required:
+  - results
+  - status
+  - result_json
+extra:
+  python:
+    source: tools/catalog_schema.py

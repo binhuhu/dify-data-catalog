@@ -1,0 +1,164 @@
+identity:
+  name: catalog_query
+  author: brianhu
+  label:
+    en_US: Catalog Query (Filter / SQL)
+    zh_Hans: 主数据条件 / SQL 关联查询
+description:
+  human:
+    en_US: Query published master-data tables via structured column filters OR safe read-only in-memory SQLite SELECT / JOIN queries across multiple tables (zero external DB).
+    zh_Hans: 支持结构化条件筛选或内存只读 SQLite SELECT / JOIN 多表关联查询（零外部数据库，数据持久化在 Dify 原生存储）。
+  llm: Query one or more published data catalog tables using FILTER conditions or read-only SQL SELECT/JOIN.
+parameters:
+- name: mode
+  type: select
+  required: true
+  default: FILTER
+  form: form
+  label:
+    en_US: Query mode
+    zh_Hans: 查询模式
+  human_description:
+    en_US: FILTER runs structured column filters on one table; SQL executes a read-only SELECT / JOIN query across tables in memory.
+    zh_Hans: FILTER 单表结构化筛选；SQL 执行只读 SELECT / JOIN 多表关联查询（拦截一切写语句）。
+  llm_description: FILTER or SQL.
+  options:
+  - value: FILTER
+    label:
+      en_US: FILTER (Structured single-table filter)
+      zh_Hans: FILTER（单表结构化筛选）
+  - value: SQL
+    label:
+      en_US: SQL (Read-only SQLite SELECT / JOIN)
+      zh_Hans: SQL（只读 SQLite 关联查询）
+- name: table
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Table name (FILTER mode)
+    zh_Hans: 表名（FILTER 模式）
+  human_description:
+    en_US: Required when mode=FILTER.
+    zh_Hans: mode=FILTER 时必填。
+  llm_description: Table name for FILTER mode.
+- name: where_json
+  type: any
+  required: false
+  form: llm
+  label:
+    en_US: Filter conditions JSON
+    zh_Hans: 筛选条件 JSON
+  human_description:
+    en_US: 'Column filter map supporting exact value or operator object {eq, ne, in, gt, gte, lt, lte, contains} (e.g. {"business_mode": "M", "enabled": true}).'
+    zh_Hans: '列筛选条件对象，支持等值或操作符 {eq, ne, in, gt, gte, lt, lte, contains}（如 {"business_mode": "M", "enabled": true}）。'
+  llm_description: Filter conditions JSON object.
+- name: select_json
+  type: any
+  required: false
+  form: form
+  label:
+    en_US: Select columns JSON
+    zh_Hans: 返回列列表 JSON
+  human_description:
+    en_US: Optional JSON array of column names to project in FILTER mode.
+    zh_Hans: 可选返回列数组（FILTER 模式）。
+  llm_description: Optional list of columns to return.
+- name: order_by
+  type: string
+  required: false
+  form: form
+  label:
+    en_US: Order by column
+    zh_Hans: 排序列
+  human_description:
+    en_US: Optional column name to sort by in FILTER mode (prefix with '-' for descending).
+    zh_Hans: 可选排序列名（前缀 '-' 表示降序）。
+  llm_description: Optional sort column.
+- name: sql
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Read-only SQL (SQL mode)
+    zh_Hans: 只读 SQL（SQL 模式）
+  human_description:
+    en_US: Single read-only SELECT / WITH query joining any published catalog tables (e.g. SELECT ... FROM scene_intent s JOIN mode_service_channel c ...).
+    zh_Hans: 单条只读 SELECT / WITH 查询，可跨表 JOIN 任意已发布主数据表。
+  llm_description: Read-only SELECT SQL statement.
+- name: sql_params_json
+  type: any
+  required: false
+  form: llm
+  label:
+    en_US: SQL bind parameters JSON
+    zh_Hans: SQL 绑定参数 JSON
+  human_description:
+    en_US: 'Optional named dict or positional list for parameterized SQL (e.g. {"scene_id": "M_P_04_01_01"}).'
+    zh_Hans: '可选命名对象或位置数组用于参数化 SQL（如 {"scene_id": "M_P_04_01_01"}）。'
+  llm_description: Optional SQL bind parameters.
+- name: tables_json
+  type: any
+  required: false
+  form: form
+  label:
+    en_US: Explicit tables to load (SQL mode)
+    zh_Hans: 显式加载表清单（SQL 模式）
+  human_description:
+    en_US: Optional JSON array of table names to load into memory for SQL mode; auto-detected from FROM/JOIN if omitted.
+    zh_Hans: 可选表名数组；留空则自动从 SQL 的 FROM/JOIN 解析加载。
+  llm_description: Optional list of table names for SQL mode.
+- name: limit
+  type: number
+  required: false
+  default: 100
+  form: form
+  label:
+    en_US: Max rows (1..500)
+    zh_Hans: 最大返回行数（1..500）
+  human_description:
+    en_US: Maximum number of rows returned (capped at 500).
+    zh_Hans: 返回行数上限（最高 500）。
+  llm_description: Row limit.
+- name: offset
+  type: number
+  required: false
+  default: 0
+  form: form
+  label:
+    en_US: Offset (FILTER mode)
+    zh_Hans: 偏移量（FILTER 模式）
+  human_description:
+    en_US: Pagination offset for FILTER mode.
+    zh_Hans: 分页偏移量。
+  llm_description: Pagination offset.
+- name: bundle_id
+  type: string
+  required: false
+  form: form
+  label:
+    en_US: Pinned snapshot bundle ID
+    zh_Hans: 钉定快照包号
+  human_description:
+    en_US: Optional immutable catalog bundle_id pin.
+    zh_Hans: 可选不可变数据快照包号。
+  llm_description: Optional pinned bundle_id.
+output_schema:
+  type: object
+  properties:
+    results:
+      type: object
+    status:
+      type: string
+    count:
+      type: number
+    result_json:
+      type: string
+  required:
+  - results
+  - status
+  - count
+  - result_json
+extra:
+  python:
+    source: tools/catalog_query.py

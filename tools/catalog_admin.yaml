@@ -1,0 +1,118 @@
+identity:
+  name: catalog_admin
+  author: brianhu
+  label:
+    en_US: Catalog Store Admin
+    zh_Hans: 主数据表治理管理
+description:
+  human:
+    en_US: Controlled atomic master-data governance — define/replace relational tables with schema & unique-key validation, upsert/delete rows, 1-second rollback, and offline snapshot export/import. Every parameter is form-locked (never LLM-exposed).
+    zh_Hans: 受控的主数据关系表原子治理：建表/整表替换（强校验列类型、主键唯一性与二级唯一索引）、增量改行/删行、1 秒回滚与离线快照导出/恢复。全部参数锁定为 form，不暴露给 LLM。
+  llm: Controlled governance tool for creating, updating, rolling back, and backing up data catalog tables.
+parameters:
+- name: op
+  type: select
+  required: true
+  default: STATUS
+  form: form
+  label:
+    en_US: Governance operation
+    zh_Hans: 治理操作
+  human_description:
+    en_US: Select the governance operation to run on CatalogStore. Write ops enforce maintenance_app_id when configured.
+    zh_Hans: 选择治理操作；配置了 maintenance_app_id 时写操作严格校验维护应用身份。
+  llm_description: Admin operation fixed in workflow configuration.
+  options:
+  - value: STATUS
+    label:
+      en_US: STATUS (Pointer & Cache Stats)
+      zh_Hans: STATUS（当前快照与缓存状态）
+  - value: HISTORY
+    label:
+      en_US: HISTORY (Snapshot Log)
+      zh_Hans: HISTORY（发布与回滚历史）
+  - value: TABLE_UPSERT
+    label:
+      en_US: TABLE_UPSERT (Create or Replace Table)
+      zh_Hans: TABLE_UPSERT（建表或整表发布）
+  - value: ROW_UPSERT
+    label:
+      en_US: ROW_UPSERT (Upsert Rows by PK)
+      zh_Hans: ROW_UPSERT（按主键批量增改行）
+  - value: ROW_DELETE
+    label:
+      en_US: ROW_DELETE (Delete Row by PK)
+      zh_Hans: ROW_DELETE（按主键删除行）
+  - value: TABLE_DELETE
+    label:
+      en_US: TABLE_DELETE (Remove Table)
+      zh_Hans: TABLE_DELETE（删除数据表）
+  - value: ROLLBACK
+    label:
+      en_US: ROLLBACK (1-Second Pointer Rollback)
+      zh_Hans: ROLLBACK（1 秒原子回滚）
+  - value: EXPORT_SNAPSHOT
+    label:
+      en_US: EXPORT_SNAPSHOT (Offline Backup)
+      zh_Hans: EXPORT_SNAPSHOT（导出离线全量备份）
+  - value: IMPORT_SNAPSHOT
+    label:
+      en_US: IMPORT_SNAPSHOT (Restore From Backup)
+      zh_Hans: IMPORT_SNAPSHOT（从备份包恢复）
+  - value: GC_PLAN
+    label:
+      en_US: GC_PLAN (Preview Reclaimable Objects)
+      zh_Hans: GC_PLAN（GC 回收预览）
+  - value: GC_APPLY
+    label:
+      en_US: GC_APPLY (Execute Confirmed GC Plan)
+      zh_Hans: GC_APPLY（执行已确认的 GC 计划）
+- name: actor_id
+  type: string
+  required: false
+  form: form
+  label:
+    en_US: Actor ID
+    zh_Hans: 操作人 ID
+  human_description:
+    en_US: Actor recorded in snapshot audit history.
+    zh_Hans: 写入审计历史的操作人标识。
+  llm_description: Actor identifier.
+- name: expected_seq
+  type: string
+  required: false
+  form: form
+  label:
+    en_US: Expected sequence (CAS)
+    zh_Hans: 期望序号（乐观锁）
+  human_description:
+    en_US: Optional integer sequence guard; returns 409 CATALOG_SEQ_STALE if snapshot advanced.
+    zh_Hans: 可选整数序号乐观锁；快照已前进时返回 409 CATALOG_SEQ_STALE。
+  llm_description: Optional expected sequence number.
+- name: payload_json
+  type: any
+  required: false
+  form: form
+  label:
+    en_US: Operation payload JSON
+    zh_Hans: 操作载荷 JSON
+  human_description:
+    en_US: 'JSON payload matching op (e.g. {doc, summary} for TABLE_UPSERT; {table, rows} for ROW_UPSERT; {table, key} for ROW_DELETE; {target_bundle_id, reason} for ROLLBACK).'
+    zh_Hans: '与操作对应的 JSON 载荷（TABLE_UPSERT 传 {doc, summary}；ROW_UPSERT 传 {table, rows}；ROW_DELETE 传 {table, key}；ROLLBACK 传 {target_bundle_id, reason}）。'
+  llm_description: Operation payload JSON object.
+output_schema:
+  type: object
+  properties:
+    results:
+      type: object
+    status_code:
+      type: number
+    result_json:
+      type: string
+  required:
+  - results
+  - status_code
+  - result_json
+extra:
+  python:
+    source: tools/catalog_admin.py
