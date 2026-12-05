@@ -492,7 +492,7 @@ from dify_plugin.errors.tool import ToolProviderCredentialValidationError
 r = PluginRegistration(DifyPluginEnv())
 assert r.configuration.author == "brianhu", r.configuration.author
 assert r.configuration.name == "data_catalog", r.configuration.name
-assert r.configuration.version == "1.1.0", r.configuration.version
+assert r.configuration.version == "1.1.1", r.configuration.version
 c = r.tools_configuration[0]
 assert [t.identity.name for t in c.tools] == [
     "catalog_lookup",
@@ -822,3 +822,204 @@ def test_http_endpoint_full_crud_delete_rollback_and_unique_guard():
     )
     assert resp_rel.status_code == 200
     assert json.loads(resp_rel.get_data(as_text=True))["released"] is True
+
+
+def test_v111_per_request_storage_wrappers_hit_cache_and_mocks_stay_isolated():
+    from catalog_engine.query import lookup_row
+    from catalog_engine.store import CatalogStore, _CatalogCache
+
+    backing: dict[str, bytes] = {}
+    kv_gets = 0
+
+    class Wrapper:
+        def __init__(self, s: dict[str, bytes], tenant_id: str = "t1") -> None:
+            self._s = s
+            self.session = SimpleNamespace(tenant_id=tenant_id)
+
+        def exist(self, key: str) -> bool:
+            return key in self._s
+
+        def get(self, key: str) -> bytes:
+            nonlocal kv_gets
+            kv_gets += 1
+            return self._s[key]
+
+        def set(self, key: str, val: bytes) -> None:
+            self._s[key] = (
+                bytes(val)
+                if isinstance(val, (bytes, bytearray))
+                else str(val).encode("utf-8")
+            )
+
+        def delete(self, key: str) -> None:
+            self._s.pop(key, None)
+
+    cache = _CatalogCache()
+    seed = CatalogStore(Wrapper(backing, "t1"), cache=cache)
+    seed.table_upsert(
+        {
+            "schema": "data-catalog.table/v1",
+            "table": "cache_probe",
+            "primary_key": ["k"],
+            "columns": {
+                "k": {"type": "string", "required": True},
+                "v": {"type": "string", "required": True},
+            },
+            "rows": [{"k": "K1", "v": "V1"}],
+        },
+        actor="ops",
+    )
+
+    cache.clear()
+    cache.pointer_hits = cache.pointer_misses = 0
+    cache.object_hits = cache.object_misses = 0
+    cache.bundle_hits = cache.bundle_misses = 0
+    kv_gets = 0
+    for _ in range(20):
+        s = CatalogStore(Wrapper(backing, "t1"), cache=cache)
+        res = lookup_row(s, "cache_probe", {"k": "K1"})
+        assert res["found"] is True and res["row"]["v"] == "V1"
+
+    stats = cache.stats()
+    assert stats["pointer_hits"] >= 19, stats
+    assert stats["cached_bundles"] == 1, stats
+    assert kv_gets == 3
+
+    # Real dify_plugin StorageInvocation pattern (fresh Session per request, shared reader, no tenant_id)
+    shared_reader = object()
+
+    class DaemonStorageWrapper(Wrapper):
+        __module__ = "dify_plugin.invocations.storage"
+
+        def __init__(self, s: dict[str, bytes], req_idx: int) -> None:
+            self._s = s
+            self.session = SimpleNamespace(
+                session_id=f"sess-{req_idx}", reader=shared_reader
+            )
+
+    d_cache = _CatalogCache()
+    for i in range(20):
+        ds = CatalogStore(DaemonStorageWrapper(backing, i), cache=d_cache)
+        res = lookup_row(ds, "cache_probe", {"k": "K1"})
+        assert res["found"] is True and res["row"]["v"] == "V1"
+    d_stats = d_cache.stats()
+    assert d_stats["pointer_hits"] >= 19, d_stats
+    assert d_stats["cached_bundles"] == 1, d_stats
+
+    # Two distinct CountingStorage mocks without tenant_id remain completely isolated
+    iso_cache = _CatalogCache()
+    m1, m2 = CountingStorage(), CountingStorage()
+    s1 = CatalogStore(m1, cache=iso_cache)
+    s2 = CatalogStore(m2, cache=iso_cache)
+    for st_inst, val in ((s1, "ONE"), (s2, "TWO")):
+        st_inst.table_upsert(
+            {
+                "schema": "data-catalog.table/v1",
+                "table": "iso_tbl",
+                "primary_key": ["k"],
+                "columns": {
+                    "k": {"type": "string", "required": True},
+                    "v": {"type": "string", "required": True},
+                },
+                "rows": [{"k": "K", "v": val}],
+            }
+        )
+    assert lookup_row(s1, "iso_tbl", {"k": "K"})["row"]["v"] == "ONE"
+    assert lookup_row(s2, "iso_tbl", {"k": "K"})["row"]["v"] == "TWO"
+
+    # Eviction: excess _bundles (>8) are evicted before hot _objects
+    ev_cache = _CatalogCache(max_bytes=4096, max_bundles_soft=8)
+    ev_cache.put_table(
+        "b" * 64,
+        {"primary_key": ["k"], "rows": [{"k": "1"}]},
+        500,
+    )
+    for idx in range(12):
+        ev_cache.put_bundle("tenant:t1", f"cat_{idx:06d}_00000000", {"seq": idx}, 400)
+    assert ev_cache.get_table("b" * 64) is not None
+    assert ev_cache.stats()["cached_bytes"] <= 4096
+
+
+def test_v111_unique_guard_opportunistic_and_explicit_purge_and_export_cap():
+    from tools.catalog_admin import CatalogAdminTool
+
+    st = CountingStorage()
+    guard = IssueUniqueGuard(st)
+
+    # Claim 20 short-TTL keys at t=100, plus 1 long-TTL active key
+    for i in range(20):
+        guard.claim(
+            "issue", f"exp-{i}", owner_id=f"ISS-{i}", ttl_seconds=10, now_ts=100.0
+        )
+    guard.claim(
+        "issue", "active-keep", owner_id="ISS-KEEP", ttl_seconds=3600, now_ts=100.0
+    )
+    uniq_before = [k for k in st.data if k.startswith("cat:v1:uniq:issue:")]
+    assert len(uniq_before) == 21
+
+    # At t=200, claiming one new key opportunistically prunes up to 16 expired keys automatically!
+    cl = guard.claim(
+        "issue", "fresh-1", owner_id="ISS-FRESH", ttl_seconds=3600, now_ts=200.0
+    )
+    assert cl["opportunistically_purged"] == 16
+    uniq_mid = [k for k in st.data if k.startswith("cat:v1:uniq:issue:")]
+    assert len(uniq_mid) == 6  # 4 remaining expired + active-keep + fresh-1
+
+    # Explicit PURGE_EXPIRED reclaims the remaining 4 expired keys while preserving the 2 active keys
+    purged = guard.purge_expired("issue", now_ts=200.0)
+    assert purged["purged"] == 4 and purged["remaining_tracked"] == 2
+    assert guard.check("issue", "active-keep", now_ts=200.0)["exists"] is True
+    assert guard.check("issue", "fresh-1", now_ts=200.0)["exists"] is True
+
+    # Dispatcher & HTTP Endpoint wiring for PURGE_EXPIRED + ROLLBACK CAS + large EXPORT_SNAPSHOT cap
+    assert invoke_unique_guard(st, {"op": "PURGE_EXPIRED"})["status"] == "SUCCEEDED"
+    assert invoke_admin(st, {"op": "PURGE_EXPIRED"})["status"] == "SUCCEEDED"
+
+    big_st = CountingStorage()
+    pad = "y" * 220_000
+    b1 = None
+    for idx in range(8):
+        r = invoke_admin(
+            big_st,
+            {
+                "op": "TABLE_UPSERT",
+                "payload_json": {
+                    "doc": {
+                        "schema": "data-catalog.table/v1",
+                        "table": f"big_tbl_{idx}",
+                        "primary_key": ["k"],
+                        "columns": {
+                            "k": {"type": "string", "required": True},
+                            "blob": {"type": "string", "required": True},
+                        },
+                        "rows": [{"k": "1", "blob": f"{idx}:{pad}"}],
+                    }
+                },
+            },
+        )
+        assert r["status"] == "SUCCEEDED"
+        if b1 is None:
+            b1 = r["result"]["bundle_id"]
+
+    stale_rb = invoke_admin(
+        big_st,
+        {
+            "op": "ROLLBACK",
+            "expected_seq": 999,
+            "payload_json": {"target_bundle_id": b1, "reason": "stale"},
+        },
+    )
+    assert stale_rb["status"] == "FAILED" and stale_rb["status_code"] == 409
+
+    tool = CatalogAdminTool.__new__(CatalogAdminTool)
+    tool.runtime = SimpleNamespace(credentials={})
+    tool.session = SimpleNamespace(storage=big_st, app_id=None)
+    tool.create_json_message = lambda d: ("json", d)
+    tool.create_variable_message = lambda k, v: ("var", k, v)
+    msgs = dict(
+        ("json_msg", m[1]) if m[0] == "json" else (m[1], m[2])
+        for m in tool._invoke({"op": "EXPORT_SNAPSHOT"})
+    )
+    assert msgs["results"]["omitted_inline_objects"] is True
+    assert msgs["results"]["object_count"] == 8
+    assert len(msgs["result_json"]) > 1_536 * 1024
