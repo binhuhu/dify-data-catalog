@@ -3,7 +3,7 @@ identity:
   name: data_catalog
   label:
     en_US: Data Catalog Service
-    zh_Hans: 主数据关系表服务 1.0
+    zh_Hans: 主数据关系表服务 1.1
   description:
     en_US: Zero-DB relational master-data & reference catalog service over Dify native storage.
     zh_Hans: 零外部数据库、基于 Dify 原生持久化存储的主数据关系表服务（与 DMN 策略引擎物理拆解）。
