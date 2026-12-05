@@ -492,7 +492,7 @@ from dify_plugin.errors.tool import ToolProviderCredentialValidationError
 r = PluginRegistration(DifyPluginEnv())
 assert r.configuration.author == "brianhu", r.configuration.author
 assert r.configuration.name == "data_catalog", r.configuration.name
-assert r.configuration.version == "1.0.0", r.configuration.version
+assert r.configuration.version == "1.1.0", r.configuration.version
 c = r.tools_configuration[0]
 assert [t.identity.name for t in c.tools] == [
     "catalog_lookup",
@@ -506,7 +506,7 @@ admin = c.tools[-1]
 assert all(p.form.value == "form" for p in admin.parameters)
 # Endpoint registered cleanly
 assert len(r.endpoints_configuration) == 1
-assert len(r.endpoints_configuration[0].endpoints) == 5
+assert len(r.endpoints_configuration[0].endpoints) == 14
 # Optional credentials check
 DataCatalogProvider().validate_credentials({})
 DataCatalogProvider().validate_credentials({"maintenance_app_id": "00000000-0000-4000-8000-000000000001"})
@@ -574,3 +574,251 @@ def test_gc_plan_apply_sql_budget_and_endpoint_validation():
         EnvironBuilder(path="/v1/query", method="POST", json=[1, 2, 3]).get_environ()
     )
     assert ep._invoke(bad_req, {}, {}).status_code == 400
+
+
+def test_http_endpoint_full_crud_delete_rollback_and_unique_guard():
+    st = CountingStorage()
+    ep = DataCatalogApiEndpoint.__new__(DataCatalogApiEndpoint)
+    ep.session = SimpleNamespace(storage=st)
+
+    # 1. Fail-closed 403 when write_api_token is not configured
+    r_no_cfg = Request(
+        EnvironBuilder(
+            path="/v1/tables/upsert",
+            method="POST",
+            json={"doc": {"table": "x"}},
+        ).get_environ()
+    )
+    resp_403 = ep._invoke(r_no_cfg, {}, {})
+    assert resp_403.status_code == 403
+    assert (
+        json.loads(resp_403.get_data(as_text=True))["error"]["code"]
+        == "WRITE_TOKEN_NOT_CONFIGURED"
+    )
+
+    settings = {
+        "api_token": "read-only-tok",
+        "write_api_token": "write-admin-tok",
+    }
+    w_hdr = {"Authorization": "Bearer write-admin-tok"}
+    r_hdr = {"Authorization": "Bearer read-only-tok"}
+
+    # 2. Read-only token is rejected (401) on write/delete routes
+    r_forbid = Request(
+        EnvironBuilder(
+            path="/v1/tables/delete",
+            method="POST",
+            headers=r_hdr,
+            json={"table": "demo_dict"},
+        ).get_environ()
+    )
+    assert ep._invoke(r_forbid, {}, settings).status_code == 401
+
+    # 3. Create table via POST /v1/tables/upsert with write_api_token
+    demo_doc = {
+        "schema": "data-catalog.table/v1",
+        "table": "demo_dict",
+        "description": "HTTP CRUD 测试表",
+        "primary_key": ["code"],
+        "columns": {
+            "code": {"type": "string", "required": True},
+            "label": {"type": "string", "required": True},
+        },
+        "rows": [{"code": "A", "label": "Alpha"}],
+    }
+    resp_create = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/tables/upsert",
+                method="POST",
+                headers=w_hdr,
+                json={"doc": demo_doc, "actor_id": "brianhu", "summary": "init"},
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_create.status_code == 200
+    bundle_v1 = json.loads(resp_create.get_data(as_text=True))["result"]["bundle_id"]
+
+    # 4. Upsert multiple rows via POST /v1/rows/upsert
+    resp_up = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/rows/upsert",
+                method="POST",
+                headers=w_hdr,
+                json={
+                    "table": "demo_dict",
+                    "actor_id": "brianhu",
+                    "rows": [
+                        {"code": "A", "label": "Alpha-Updated"},
+                        {"code": "B", "label": "Beta"},
+                        {"code": "C", "label": "Gamma"},
+                    ],
+                },
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_up.status_code == 200
+    up_body = json.loads(resp_up.get_data(as_text=True))["result"]
+    assert up_body["updated"] == 1 and up_body["inserted"] == 2
+
+    # 5. Describe & lookup via clean REST aliases (write_api_token also passes read auth)
+    resp_desc = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/tables/describe",
+                query_string={"table": "demo_dict"},
+                method="GET",
+                headers=w_hdr,
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_desc.status_code == 200
+    assert json.loads(resp_desc.get_data(as_text=True))["row_count"] == 3
+
+    resp_lk = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/lookup",
+                method="POST",
+                headers=r_hdr,
+                json={"table": "demo_dict", "key": {"code": "A"}},
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_lk.status_code == 200
+    assert json.loads(resp_lk.get_data(as_text=True))["row"]["label"] == "Alpha-Updated"
+
+    # 6. Batch delete 2 rows via POST /v1/rows/delete (keys list)
+    resp_del = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/rows/delete",
+                method="POST",
+                headers=w_hdr,
+                json={
+                    "table": "demo_dict",
+                    "keys": [{"code": "B"}, {"code": "C"}],
+                },
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_del.status_code == 200
+    assert json.loads(resp_del.get_data(as_text=True))["result"]["deleted"] == 2
+
+    # 7. Delete table via POST /v1/tables/delete, then 1-second rollback via POST /v1/rollback!
+    resp_tdel = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/tables/delete",
+                method="POST",
+                headers=w_hdr,
+                json={"table": "demo_dict"},
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_tdel.status_code == 200
+
+    resp_rb = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/rollback",
+                method="POST",
+                headers=w_hdr,
+                json={"target_bundle_id": bundle_v1, "reason": "restore demo_dict"},
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_rb.status_code == 200
+    assert json.loads(resp_rb.get_data(as_text=True))["result"]["rolled_back"] is True
+
+    resp_hist = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/history",
+                query_string={"limit": "5"},
+                method="GET",
+                headers=r_hdr,
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_hist.status_code == 200
+    assert len(json.loads(resp_hist.get_data(as_text=True))["result"]["history"]) >= 4
+
+    # 8. POST /v1/unique-guard: CHECK works with read token; CLAIM/RELEASE require write_api_token
+    ug_key = {"order_id": "ORD-999", "scene_id": "M_P_04_01_01"}
+    assert (
+        ep._invoke(
+            Request(
+                EnvironBuilder(
+                    path="/v1/unique-guard",
+                    method="POST",
+                    headers=r_hdr,
+                    json={"op": "CHECK", "unique_key": ug_key},
+                ).get_environ()
+            ),
+            {},
+            settings,
+        ).status_code
+        == 200
+    )
+    assert (
+        ep._invoke(
+            Request(
+                EnvironBuilder(
+                    path="/v1/unique-guard",
+                    method="POST",
+                    headers=r_hdr,
+                    json={"op": "CLAIM", "unique_key": ug_key, "owner_id": "ISS-999"},
+                ).get_environ()
+            ),
+            {},
+            settings,
+        ).status_code
+        == 401
+    )
+    resp_claim = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/unique-guard",
+                method="POST",
+                headers=w_hdr,
+                json={"op": "CLAIM", "unique_key": ug_key, "owner_id": "ISS-999"},
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_claim.status_code == 200
+    assert json.loads(resp_claim.get_data(as_text=True))["claimed"] is True
+
+    resp_rel = ep._invoke(
+        Request(
+            EnvironBuilder(
+                path="/v1/unique-guard",
+                method="POST",
+                headers=w_hdr,
+                json={"op": "RELEASE", "unique_key": ug_key},
+            ).get_environ()
+        ),
+        {},
+        settings,
+    )
+    assert resp_rel.status_code == 200
+    assert json.loads(resp_rel.get_data(as_text=True))["released"] is True
