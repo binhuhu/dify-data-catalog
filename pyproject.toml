@@ -1,6 +1,6 @@
 [project]
 name = "dify-data-catalog-plugin"
-version = "1.0.0"
+version = "1.1.0"
 description = "Zero-DB relational master-data & reference catalog service over Dify native storage"
 requires-python = ">=3.12"
 dependencies = [
