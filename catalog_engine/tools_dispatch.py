@@ -94,9 +94,12 @@ def invoke_lookup(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
     try:
         table = str(params.get("table") or "").strip()
         _require(bool(table), "PARAM_REQUIRED", "table is required.")
-        key = _parse_json(
-            params.get("key_json"), "key_json", allow_none=False, expect=dict
+        raw_key = (
+            params.get("key_json")
+            if params.get("key_json") is not None
+            else params.get("key")
         )
+        key = _parse_json(raw_key, "key_json", allow_none=False, expect=dict)
         bundle_id = str(params.get("bundle_id") or "").strip() or None
         return lookup_row(CatalogStore(storage), table, key, bundle_id=bundle_id)
     except CatalogError as exc:
@@ -118,14 +121,24 @@ def invoke_query(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
 
         if mode == "SQL":
             sql = str(params.get("sql") or "").strip()
+            raw_sp = (
+                params.get("sql_params_json")
+                if params.get("sql_params_json") is not None
+                else params.get("sql_params")
+            )
             sql_params = _parse_json(
-                params.get("sql_params_json"),
+                raw_sp,
                 "sql_params_json",
                 allow_none=True,
                 expect=(dict, list),
             )
+            raw_tables = (
+                params.get("tables_json")
+                if params.get("tables_json") is not None
+                else params.get("tables")
+            )
             tables = _parse_json(
-                params.get("tables_json"), "tables_json", allow_none=True, expect=list
+                raw_tables, "tables_json", allow_none=True, expect=list
             )
             return sql_query(
                 store,
@@ -138,12 +151,18 @@ def invoke_query(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
 
         table = str(params.get("table") or "").strip()
         _require(bool(table), "PARAM_REQUIRED", "table is required when mode=FILTER.")
-        where = _parse_json(
-            params.get("where_json"), "where_json", allow_none=True, expect=dict
+        raw_where = (
+            params.get("where_json")
+            if params.get("where_json") is not None
+            else params.get("where")
         )
-        select = _parse_json(
-            params.get("select_json"), "select_json", allow_none=True, expect=list
+        where = _parse_json(raw_where, "where_json", allow_none=True, expect=dict)
+        raw_sel = (
+            params.get("select_json")
+            if params.get("select_json") is not None
+            else params.get("select")
         )
+        select = _parse_json(raw_sel, "select_json", allow_none=True, expect=list)
         order_by = str(params.get("order_by") or "").strip() or None
         return filter_query(
             store,
@@ -195,7 +214,11 @@ def invoke_unique_guard(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
     try:
         op = str(params.get("op") or "CHECK").strip().upper()
         ns = str(params.get("namespace") or "issue").strip()
-        raw_key = params.get("unique_key_json")
+        raw_key = (
+            params.get("unique_key_json")
+            if params.get("unique_key_json") is not None
+            else params.get("unique_key")
+        )
         if (
             isinstance(raw_key, str)
             and raw_key.strip()
@@ -217,8 +240,13 @@ def invoke_unique_guard(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
                 or DEFAULT_TTL_SECONDS
             )
             owner_id = str(params.get("owner_id") or "").strip()
+            raw_meta = (
+                params.get("metadata_json")
+                if params.get("metadata_json") is not None
+                else params.get("metadata")
+            )
             meta = _parse_json(
-                params.get("metadata_json"),
+                raw_meta,
                 "metadata_json",
                 allow_none=True,
                 expect=dict,
@@ -297,15 +325,19 @@ def invoke_admin(
             return {"status": "SUCCEEDED", "status_code": 200, "result": res}
         if op == "ROW_DELETE":
             tname = str(payload.get("table") or "").strip()
-            key = payload.get("key")
+            key_or_keys = (
+                payload.get("keys")
+                if payload.get("keys") is not None
+                else payload.get("key")
+            )
             _require(
-                bool(tname) and isinstance(key, dict),
+                bool(tname) and isinstance(key_or_keys, (dict, list)),
                 "PARAM_REQUIRED",
-                "ROW_DELETE requires payload_json.{table, key}.",
+                "ROW_DELETE requires payload_json.{table, key} (or keys).",
             )
             res = store.row_delete(
                 tname,
-                key,
+                key_or_keys,
                 actor=actor,
                 summary=str(payload.get("summary") or ""),
                 expected_seq=exp_seq,

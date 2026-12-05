@@ -672,25 +672,30 @@ class CatalogStore:
     def row_delete(
         self,
         table_name: str,
-        key: dict[str, Any],
+        key: dict[str, Any] | list[dict[str, Any]],
         *,
         actor: str = "operator",
         summary: str = "",
         expected_seq: int | None = None,
     ) -> dict[str, Any]:
         aid = self._valid_actor(actor)
+        keys_list = [key] if isinstance(key, dict) else key
         _require(
-            isinstance(key, dict) and bool(key),
+            isinstance(keys_list, list)
+            and len(keys_list) >= 1
+            and all(isinstance(k, dict) and bool(k) for k in keys_list),
             "KEY_REQUIRED",
-            "key must be a non-empty JSON object.",
+            "key must be a non-empty JSON object (or non-empty list of key objects).",
         )
         with _WRITE_LOCK:
             cur = self.load_table(table_name, fresh=True)
             doc = deepcopy(cur["doc"])
             pk = doc["primary_key"]
-            target_k = row_key_tuple(key, pk)
+            target_ks = {row_key_tuple(k, pk) for k in keys_list}
             before = len(doc["rows"])
-            doc["rows"] = [r for r in doc["rows"] if row_key_tuple(r, pk) != target_k]
+            doc["rows"] = [
+                r for r in doc["rows"] if row_key_tuple(r, pk) not in target_ks
+            ]
             deleted = before - len(doc["rows"])
             _require(
                 deleted > 0,
@@ -701,7 +706,7 @@ class CatalogStore:
             res = self.table_upsert(
                 doc,
                 actor=aid,
-                summary=summary or f"Delete {deleted} row from {table_name}",
+                summary=summary or f"Delete {deleted} row(s) from {table_name}",
                 expected_seq=expected_seq,
             )
             return {**res, "deleted": deleted}
