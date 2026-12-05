@@ -1,0 +1,576 @@
+"""Comprehensive S-Grade test suite for standalone brianhu/data_catalog 1.0.0."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+from werkzeug.test import EnvironBuilder
+from werkzeug.wrappers import Request
+
+from catalog_engine.tools_dispatch import (
+    invoke_admin,
+    invoke_lookup,
+    invoke_query,
+    invoke_schema,
+    invoke_unique_guard,
+)
+from catalog_engine.unique_guard import IssueUniqueGuard
+from endpoints.catalog_api import DataCatalogApiEndpoint
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class CountingStorage:
+    def __init__(self) -> None:
+        self.data: dict[str, bytes] = {}
+        self.gets = 0
+        self.sets = 0
+
+    def exist(self, key: str) -> bool:
+        return key in self.data
+
+    def get(self, key: str) -> bytes:
+        self.gets += 1
+        return self.data[key]
+
+    def set(self, key: str, val: bytes) -> None:
+        self.sets += 1
+        self.data[key] = (
+            bytes(val)
+            if isinstance(val, (bytes, bytearray))
+            else str(val).encode("utf-8")
+        )
+
+    def delete(self, key: str) -> None:
+        self.data.pop(key, None)
+
+
+def _seed_master_tables(st: CountingStorage) -> dict[str, str]:
+    scene_intent = {
+        "schema": "data-catalog.table/v1",
+        "table": "scene_intent",
+        "description": "场景与意图关系表",
+        "primary_key": ["scene_id"],
+        "columns": {
+            "scene_id": {"type": "string", "required": True},
+            "scene_name": {"type": "string", "required": True},
+            "intent": {"type": "string", "required": True},
+            "product_code": {"type": "string", "required": True},
+            "role": {"type": "string", "required": True},
+        },
+        "rows": [
+            {
+                "scene_id": "M_P_04_01_01",
+                "scene_name": "乘客物品遗失寻找",
+                "intent": "LOST_PROPERTY_SEARCH",
+                "product_code": "EXPRESS",
+                "role": "P",
+            },
+            {
+                "scene_id": "M_P_01_02_01",
+                "scene_name": "乘客费用多收申诉",
+                "intent": "FEE_DISPUTE",
+                "product_code": "PREMIER",
+                "role": "P",
+            },
+        ],
+    }
+
+    product_mode = {
+        "schema": "data-catalog.table/v1",
+        "table": "product_business_mode",
+        "description": "品类与业务模式关系表",
+        "primary_key": ["product_code"],
+        "columns": {
+            "product_code": {"type": "string", "required": True},
+            "product_name": {"type": "string", "required": True},
+            "business_mode": {"type": "string", "required": True},
+        },
+        "rows": [
+            {"product_code": "EXPRESS", "product_name": "快车", "business_mode": "M"},
+            {"product_code": "PREMIER", "product_name": "专车", "business_mode": "M"},
+            {"product_code": "FREIGHT", "product_name": "货运", "business_mode": "HY"},
+        ],
+    }
+
+    mode_channel = {
+        "schema": "data-catalog.table/v1",
+        "table": "mode_service_channel",
+        "description": "业务模式与服务渠道关系表",
+        "primary_key": ["business_mode", "role", "channel_code"],
+        "unique_indexes": [["channel_code"]],
+        "columns": {
+            "business_mode": {"type": "string", "required": True},
+            "role": {"type": "string", "required": True},
+            "channel_code": {"type": "string", "required": True},
+            "channel_name": {"type": "string", "required": True},
+            "enabled": {"type": "boolean", "required": True},
+        },
+        "rows": [
+            {
+                "business_mode": "M",
+                "role": "P",
+                "channel_code": "M_P_Live_Chat",
+                "channel_name": "出行乘客在线客服",
+                "enabled": True,
+            },
+            {
+                "business_mode": "M",
+                "role": "D",
+                "channel_code": "M_D_Voice_Line",
+                "channel_name": "出行司机语音专线",
+                "enabled": True,
+            },
+            {
+                "business_mode": "HY",
+                "role": "P",
+                "channel_code": "HY_P_Live_Chat",
+                "channel_name": "货运货主在线客服",
+                "enabled": False,
+            },
+        ],
+    }
+
+    cap_catalog = {
+        "schema": "data-catalog.table/v1",
+        "table": "capability_catalog",
+        "description": "能力与原值字典表",
+        "primary_key": ["capability_id"],
+        "columns": {
+            "capability_id": {"type": "string", "required": True},
+            "domain": {"type": "string", "required": True},
+            "infos": {"type": "array", "required": True},
+        },
+        "rows": [
+            {
+                "capability_id": "sop.lost.order_detail",
+                "domain": "LOST_PROPERTY",
+                "infos": ["订单.结束时间", "订单.隐私号有效"],
+            },
+            {
+                "capability_id": "user.confirm.lost_item",
+                "domain": "INTERACTION",
+                "infos": ["物品.特征描述", "沟通.是否已联系司机", "费用.是否接受邮费"],
+            },
+        ],
+    }
+
+    issue_rules = {
+        "schema": "data-catalog.table/v1",
+        "table": "issue_identity_rules",
+        "description": "各场景 Issue 唯一性口径与去重窗口定义表",
+        "primary_key": ["scene_id"],
+        "columns": {
+            "scene_id": {"type": "string", "required": True},
+            "unique_fields": {"type": "array", "required": True},
+            "dedup_window_hours": {"type": "integer", "required": True},
+            "on_duplicate": {"type": "string", "required": True},
+        },
+        "rows": [
+            {
+                "scene_id": "M_P_04_01_01",
+                "unique_fields": ["order_id", "scene_id", "issue_type"],
+                "dedup_window_hours": 72,
+                "on_duplicate": "MERGE_EXISTING",
+            }
+        ],
+    }
+
+    bundles = {}
+    for doc in (scene_intent, product_mode, mode_channel, cap_catalog, issue_rules):
+        r = invoke_admin(
+            st,
+            {"op": "TABLE_UPSERT", "actor_id": "brianhu", "payload_json": {"doc": doc}},
+        )
+        assert r["status"] == "SUCCEEDED", r
+        bundles[doc["table"]] = r["result"]["bundle_id"]
+    return bundles
+
+
+def test_relational_master_data_lookup_filter_and_readonly_sqlite_join():
+    st = CountingStorage()
+    _seed_master_tables(st)
+
+    # 1. O(1) primary-key lookup on M_P_Live_Chat
+    lk = invoke_lookup(
+        st,
+        {
+            "table": "mode_service_channel",
+            "key_json": {
+                "business_mode": "M",
+                "role": "P",
+                "channel_code": "M_P_Live_Chat",
+            },
+        },
+    )
+    assert lk["status"] == "SUCCEEDED" and lk["found"] is True
+    assert lk["row"]["channel_name"] == "出行乘客在线客服"
+
+    # 2. Structured FILTER query
+    fq = invoke_query(
+        st,
+        {
+            "mode": "FILTER",
+            "table": "mode_service_channel",
+            "where_json": {"business_mode": "M", "enabled": True},
+            "order_by": "channel_code",
+        },
+    )
+    assert fq["status"] == "SUCCEEDED" and fq["count"] == 2
+    assert [r["channel_code"] for r in fq["rows"]] == [
+        "M_D_Voice_Line",
+        "M_P_Live_Chat",
+    ]
+
+    # 3. 3-table read-only SQLite JOIN query (scene_intent -> product_business_mode -> mode_service_channel)
+    jq = invoke_query(
+        st,
+        {
+            "mode": "SQL",
+            "sql": """
+                SELECT s.scene_id, s.intent, m.business_mode, c.channel_code, c.channel_name
+                FROM scene_intent s
+                JOIN product_business_mode m ON s.product_code = m.product_code
+                JOIN mode_service_channel c ON m.business_mode = c.business_mode AND s.role = c.role
+                WHERE s.scene_id = :sid AND c.enabled = 1
+            """,
+            "sql_params_json": {"sid": "M_P_04_01_01"},
+        },
+    )
+    assert jq["status"] == "SUCCEEDED" and jq["count"] == 1
+    assert jq["rows"][0]["channel_code"] == "M_P_Live_Chat"
+    assert jq["rows"][0]["intent"] == "LOST_PROPERTY_SEARCH"
+
+    # 4. Write / destructive SQL statements are deterministically blocked!
+    for bad_sql in (
+        "DROP TABLE mode_service_channel",
+        "DELETE FROM mode_service_channel",
+        "INSERT INTO mode_service_channel VALUES ('X','P','C','N',1)",
+        "PRAGMA table_info(mode_service_channel)",
+        "SELECT * FROM mode_service_channel; DROP TABLE scene_intent",
+    ):
+        res = invoke_query(st, {"mode": "SQL", "sql": bad_sql})
+        assert res["status"] == "FAILED", bad_sql
+
+
+def test_unique_constraints_atomic_row_upsert_rollback_and_backup():
+    st = CountingStorage()
+    bundles = _seed_master_tables(st)
+
+    # Duplicate unique_index (channel_code) is rejected before mutating STABLE!
+    bad_upsert = invoke_admin(
+        st,
+        {
+            "op": "ROW_UPSERT",
+            "actor_id": "brianhu",
+            "payload_json": {
+                "table": "mode_service_channel",
+                "rows": [
+                    {
+                        "business_mode": "HY",
+                        "role": "D",
+                        "channel_code": "M_P_Live_Chat",  # collides with unique_index!
+                        "channel_name": "重复渠道",
+                        "enabled": True,
+                    }
+                ],
+            },
+        },
+    )
+    assert (
+        bad_upsert["status"] == "FAILED"
+        and bad_upsert["error"]["code"] == "UNIQUE_INDEX_CONFLICT"
+    )
+
+    # Valid row upsert adds a new channel & advances bundle
+    snap_before = invoke_admin(st, {"op": "STATUS"})["result"]["stable"]["bundle_id"]
+    up = invoke_admin(
+        st,
+        {
+            "op": "ROW_UPSERT",
+            "actor_id": "brianhu",
+            "payload_json": {
+                "table": "mode_service_channel",
+                "rows": [
+                    {
+                        "business_mode": "M",
+                        "role": "P",
+                        "channel_code": "M_P_Lost_VIP",
+                        "channel_name": "物品遗失VIP通道",
+                        "enabled": True,
+                    }
+                ],
+            },
+        },
+    )
+    assert up["status"] == "SUCCEEDED" and up["result"]["inserted"] == 1
+    assert (
+        invoke_lookup(
+            st,
+            {
+                "table": "mode_service_channel",
+                "key_json": {
+                    "business_mode": "M",
+                    "role": "P",
+                    "channel_code": "M_P_Lost_VIP",
+                },
+            },
+        )["found"]
+        is True
+    )
+
+    # 1-second atomic rollback reverts M_P_Lost_VIP instantly
+    rb = invoke_admin(
+        st,
+        {
+            "op": "ROLLBACK",
+            "actor_id": "brianhu",
+            "payload_json": {
+                "target_bundle_id": snap_before,
+                "reason": "revert channel",
+            },
+        },
+    )
+    assert rb["status"] == "SUCCEEDED" and rb["result"]["rolled_back"] is True
+    assert (
+        invoke_lookup(
+            st,
+            {
+                "table": "mode_service_channel",
+                "key_json": {
+                    "business_mode": "M",
+                    "role": "P",
+                    "channel_code": "M_P_Lost_VIP",
+                },
+            },
+        )["found"]
+        is False
+    )
+
+    # Backup EXPORT_SNAPSHOT -> clean storage IMPORT_SNAPSHOT roundtrip
+    exp = invoke_admin(st, {"op": "EXPORT_SNAPSHOT"})["result"]
+    st2 = CountingStorage()
+    imp = invoke_admin(
+        st2,
+        {
+            "op": "IMPORT_SNAPSHOT",
+            "actor_id": "restore",
+            "payload_json": {"export": exp},
+        },
+    )
+    assert imp["status"] == "SUCCEEDED"
+    assert (
+        invoke_lookup(
+            st2,
+            {
+                "table": "mode_service_channel",
+                "key_json": {
+                    "business_mode": "M",
+                    "role": "P",
+                    "channel_code": "M_P_Live_Chat",
+                },
+            },
+        )["found"]
+        is True
+    )
+    assert bundles["issue_identity_rules"]
+
+
+def test_issue_unique_guard_ttl_and_idempotency():
+    st = CountingStorage()
+    guard = IssueUniqueGuard(st)
+    key = {
+        "order_id": "ORD-LOST-001",
+        "scene_id": "M_P_04_01_01",
+        "issue_type": "COMPLAINT",
+    }
+
+    # Initially absent
+    c0 = guard.check("issue", key, now_ts=1000.0)
+    assert (
+        c0["exists"] is False
+        and c0["consistency_level"] == "BEST_EFFORT_KV_IDEMPOTENCY"
+    )
+
+    # First claim succeeds
+    cl1 = guard.claim(
+        "issue",
+        key,
+        owner_id="ISS-20261205-001",
+        ttl_seconds=3600,
+        metadata={"channel": "M_P_Live_Chat"},
+        now_ts=1000.0,
+    )
+    assert cl1["claimed"] is True and cl1["duplicate"] is False
+
+    # Second claim within TTL window detects duplicate and returns original issue_id!
+    cl2 = guard.claim(
+        "issue", key, owner_id="ISS-20261205-002", ttl_seconds=3600, now_ts=2000.0
+    )
+    assert cl2["claimed"] is False and cl2["duplicate"] is True
+    assert cl2["existing_record"]["owner_id"] == "ISS-20261205-001"
+
+    # After TTL window expires (1000 + 3600 < 5000), a new issue can be claimed cleanly
+    cl3 = guard.claim(
+        "issue", key, owner_id="ISS-20261205-003", ttl_seconds=3600, now_ts=5000.0
+    )
+    assert (
+        cl3["claimed"] is True
+        and cl3["duplicate"] is False
+        and cl3["record"]["owner_id"] == "ISS-20261205-003"
+    )
+
+    # Explicit release clears the active key via dispatcher
+    rel = invoke_unique_guard(
+        st, {"op": "RELEASE", "namespace": "issue", "unique_key_json": key}
+    )
+    assert rel["status"] == "SUCCEEDED" and rel["released"] is True
+
+
+def test_reference_snapshot_and_http_endpoint_service():
+    st = CountingStorage()
+    _seed_master_tables(st)
+
+    # Export reference_snapshot for brianhu/dmn_core 1.0.0 weak cross-check
+    snap = invoke_schema(st, {"op": "REFERENCE_SNAPSHOT"})
+    assert snap["status"] == "SUCCEEDED"
+    rs = snap["reference_snapshot"]
+    assert "sop.lost.order_detail" in rs["capabilities"]
+    assert "M_P_04_01_01" in rs["scenes"]
+
+    # Exercise Dify HTTP Endpoint directly with Bearer token auth
+    ep = DataCatalogApiEndpoint.__new__(DataCatalogApiEndpoint)
+    ep.session = SimpleNamespace(storage=st)
+    settings = {"api_token": "secret-catalog-token"}
+
+    # Missing Bearer token -> 401
+    req_unauth = Request(EnvironBuilder(path="/v1/tables", method="GET").get_environ())
+    assert ep._invoke(req_unauth, {}, settings).status_code == 401
+
+    # Valid Bearer token -> GET /v1/tables
+    req_tables = Request(
+        EnvironBuilder(
+            path="/v1/tables",
+            method="GET",
+            headers={"Authorization": "Bearer secret-catalog-token"},
+        ).get_environ()
+    )
+    resp_tables = ep._invoke(req_tables, {}, settings)
+    assert resp_tables.status_code == 200
+    assert len(json.loads(resp_tables.get_data(as_text=True))["tables"]) == 5
+
+    # Valid Bearer token -> POST /v1/query (JOIN)
+    req_query = Request(
+        EnvironBuilder(
+            path="/v1/query",
+            method="POST",
+            headers={"Authorization": "Bearer secret-catalog-token"},
+            json={
+                "mode": "SQL",
+                "sql": "SELECT channel_code FROM mode_service_channel WHERE business_mode='M' AND role='P'",
+            },
+        ).get_environ()
+    )
+    resp_q = ep._invoke(req_query, {}, settings)
+    assert resp_q.status_code == 200
+    assert json.loads(resp_q.get_data(as_text=True))["rows"] == [
+        {"channel_code": "M_P_Live_Chat"}
+    ]
+
+
+def test_dify_sdk_registers_brianhu_data_catalog_v1():
+    code = """
+from dify_plugin import DifyPluginEnv
+from dify_plugin.core.plugin_registration import PluginRegistration
+from provider.data_catalog import DataCatalogProvider
+from dify_plugin.errors.tool import ToolProviderCredentialValidationError
+
+r = PluginRegistration(DifyPluginEnv())
+assert r.configuration.author == "brianhu", r.configuration.author
+assert r.configuration.name == "data_catalog", r.configuration.name
+assert r.configuration.version == "1.0.0", r.configuration.version
+c = r.tools_configuration[0]
+assert [t.identity.name for t in c.tools] == [
+    "catalog_lookup",
+    "catalog_query",
+    "catalog_schema",
+    "catalog_unique_guard",
+    "catalog_admin",
+]
+# Admin tool locks ALL parameters to form (never llm)
+admin = c.tools[-1]
+assert all(p.form.value == "form" for p in admin.parameters)
+# Endpoint registered cleanly
+assert len(r.endpoints_configuration) == 1
+assert len(r.endpoints_configuration[0].endpoints) == 5
+# Optional credentials check
+DataCatalogProvider().validate_credentials({})
+DataCatalogProvider().validate_credentials({"maintenance_app_id": "00000000-0000-4000-8000-000000000001"})
+try:
+    DataCatalogProvider().validate_credentials({"maintenance_app_id": "BAD"})
+    raise SystemExit("bad uuid must fail")
+except ToolProviderCredentialValidationError:
+    pass
+"""
+    subprocess.run(
+        [sys.executable, "-c", code], cwd=ROOT, check=True, capture_output=True
+    )
+
+
+def test_gc_plan_apply_sql_budget_and_endpoint_validation():
+    st = CountingStorage()
+    _seed_master_tables(st)
+
+    # GC preview -> apply keeps active STABLE bundle intact while reclaiming older unreferenced bundles
+    plan = invoke_admin(st, {"op": "GC_PLAN", "payload_json": {"keep_bundles": 1}})
+    assert plan["status"] == "SUCCEEDED" and len(plan["result"]["reclaim_bundles"]) >= 1
+    ap = invoke_admin(
+        st,
+        {
+            "op": "GC_APPLY",
+            "payload_json": {
+                "keep_bundles": 1,
+                "plan_sha256": plan["result"]["plan_sha256"],
+            },
+        },
+    )
+    assert ap["status"] == "SUCCEEDED" and ap["result"]["deleted_bundles"] >= 1
+    assert (
+        invoke_lookup(
+            st,
+            {
+                "table": "mode_service_channel",
+                "key_json": {
+                    "business_mode": "M",
+                    "role": "P",
+                    "channel_code": "M_P_Live_Chat",
+                },
+            },
+        )["found"]
+        is True
+    )
+
+    # Runaway recursive CTE hits SQL VM step budget instead of hanging
+    runaway = invoke_query(
+        st,
+        {
+            "mode": "SQL",
+            "sql": "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT max(x) FROM c",
+        },
+    )
+    assert (
+        runaway["status"] == "FAILED"
+        and runaway["error"]["code"] == "SQL_BUDGET_EXCEEDED"
+    )
+
+    # Non-dict JSON body on Endpoint returns 400 INVALID_JSON_BODY
+    ep = DataCatalogApiEndpoint.__new__(DataCatalogApiEndpoint)
+    ep.session = SimpleNamespace(storage=st)
+    bad_req = Request(
+        EnvironBuilder(path="/v1/query", method="POST", json=[1, 2, 3]).get_environ()
+    )
+    assert ep._invoke(bad_req, {}, {}).status_code == 400
