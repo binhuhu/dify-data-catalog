@@ -1,6 +1,6 @@
-# `brianhu/data_catalog` 1.1.0 — Dify 原生主数据关系表与幂等守卫服务
+# `brianhu/data_catalog` 1.1.1 — Dify 原生主数据关系表与幂等守卫服务
 
-零外部数据库、100% 直跑 Dify / AgentHub 原生 1 GiB 持久化存储的结构化关系表与参考主数据服务（与纯策略引擎 `brianhu/dmn_core` 1.0.0 彻底物理拆解）。
+零外部数据库、100% 直跑 Dify 原生 1 GiB 持久化存储的结构化关系表与参考主数据服务（与纯策略引擎 `brianhu/dmn_core` 1.1.2 彻底物理拆解）。
 
 ## 承接的数据域
 
@@ -36,5 +36,11 @@
 ## 打包命令
 
 ```bash
-dify plugin package . -o brianhu-data_catalog-1.1.0.difypkg
+dify plugin package . -o brianhu-data_catalog-1.1.1.difypkg
 ```
+
+## 1.1.1 修订
+
+- 修复按请求重建 `session.storage` 包装器时的 `_CatalogCache` 作用域推导、指针缓存统计与 LRU 均衡淘汰，杜绝重复快照清单挤占热表缓存。
+- `IssueUniqueGuard` 增加过期索引与 `CLAIM` 时机性自动清理，并在 `catalog_unique_guard` 与 `catalog_admin` 中支持显式 `PURGE_EXPIRED`。
+- `ROLLBACK` 支持可选 `expected_seq` 乐观锁，并防止大体积 `EXPORT_SNAPSHOT` 在 Tool 模式下三倍重复序列化。
