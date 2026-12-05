@@ -1,0 +1,36 @@
+settings:
+- name: api_token
+  type: secret-input
+  required: false
+  label:
+    en_US: Optional Bearer API Token
+    zh_Hans: 可选只读接口鉴权令牌
+  help:
+    en_US: If configured, HTTP requests to the Data Catalog Endpoint must include Authorization Bearer <token>.
+    zh_Hans: 可选：配置后 HTTP 请求须携带 Authorization Bearer <token>。
+endpoints:
+- path: /v1/status
+  method: GET
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/tables
+  method: GET
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/reference-snapshot
+  method: GET
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/lookup
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
+- path: /v1/query
+  method: POST
+  extra:
+    python:
+      source: endpoints/catalog_api.py
