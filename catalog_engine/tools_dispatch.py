@@ -1,11 +1,20 @@
-"""Unified dispatcher for brianhu/data_catalog 1.0.0 tools and Dify HTTP Endpoint."""
+"""Unified dispatcher for brianhu/data_catalog 1.2.0 tools and Dify HTTP Endpoint."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+from pathlib import Path
 import re
+import threading
+import time
 from typing import Any
 
+from catalog_engine.fact_fabric import (
+    EphemeralFactSnapshotPool,
+    FactFabricKernel,
+)
 from catalog_engine.query import (
     build_reference_snapshot,
     filter_query,
@@ -18,6 +27,30 @@ from catalog_engine.unique_guard import DEFAULT_TTL_SECONDS, IssueUniqueGuard
 APP_ID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
+
+FACT_FABRIC_SECRET_KEYS: tuple[str, ...] = (
+    "worksheet_caller",
+    "worksheet_auth",
+    "worksheet_read",
+    "order_sign_part1",
+    "order_sign_part2",
+    "track_sign_part1",
+    "track_sign_part2",
+    "cashier_es_auth",
+    "refund_sign_key",
+    "easterly_comp_auth",
+    "dibot_sign_key",
+)
+
+_FABRIC_LOCK = threading.Lock()
+_FABRIC_EXEC_LOCK = threading.Lock()
+_FABRIC_LOOP: asyncio.AbstractEventLoop | None = None
+_SHARED_SNAPSHOT_POOL = EphemeralFactSnapshotPool(
+    max_bytes=64 * 1024 * 1024, default_ttl_s=120
+)
+_CACHED_KERNEL_ENTRY: tuple[str, str, FactFabricKernel] | None = None
+_CACHED_TRANSPORTS: dict[tuple[str, str], Any] = {}
+_DEFAULT_SEED_FILE = Path(__file__).resolve().parents[1] / "seeds" / "master_catalog_v1.json"
 
 _ADMIN_WRITE_OPS = {
     "TABLE_UPSERT",
@@ -215,6 +248,8 @@ def invoke_unique_guard(storage: Any, params: dict[str, Any]) -> dict[str, Any]:
     try:
         op = str(params.get("op") or "CHECK").strip().upper()
         guard = IssueUniqueGuard(storage)
+        if op == "STATS":
+            return guard.stats()
         if op == "PURGE_EXPIRED":
             raw_ns = params.get("namespace")
             ns_opt = (
@@ -436,3 +471,174 @@ def invoke_admin(
         raise CatalogError("INVALID_ADMIN_OP", f"Unsupported catalog_admin op {op!r}.")
     except CatalogError as exc:
         return _err(exc)
+
+
+def _get_fabric_loop() -> asyncio.AbstractEventLoop:
+    """Return a reusable non-closed event loop without parking `run_forever()` on gevent's OS thread."""
+    global _FABRIC_LOOP
+    with _FABRIC_LOCK:
+        if _FABRIC_LOOP is None or _FABRIC_LOOP.is_closed():
+            _FABRIC_LOOP = asyncio.new_event_loop()
+        return _FABRIC_LOOP
+
+
+def _collect_fabric_secrets(
+    params: dict[str, Any], credentials: dict[str, Any] | None
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    creds = credentials if isinstance(credentials, dict) else {}
+    for k in FACT_FABRIC_SECRET_KEYS:
+        for cand in (params.get(k), params.get(k.upper()), creds.get(k), creds.get(k.upper())):
+            if isinstance(cand, str):
+                s = cand.strip()
+                if s and not s.startswith("{{#") and s != "[__HIDDEN__]":
+                    merged[k] = s
+                    merged[k.upper()] = s
+                    break
+    return merged
+
+
+def _get_or_build_fabric_kernel(
+    storage: Any, pinned_bundle_id: str | None = None
+) -> FactFabricKernel:
+    global _CACHED_KERNEL_ENTRY
+    store = CatalogStore(storage) if storage is not None else None
+    loaded_cap: dict[str, Any] | None = None
+    city_rows: list[dict[str, Any]] = []
+    bundle_id = "cat_000078_db9c3777"
+    cap_sha = ""
+
+    if store is not None:
+        try:
+            listing = store.list_tables(bundle_id=pinned_bundle_id)
+            tbl_map = {t["table"]: t for t in (listing.get("tables") or []) if isinstance(t, dict) and t.get("table")}
+            if "capability_catalog" in tbl_map:
+                bundle_id = str(listing.get("bundle_id") or bundle_id)
+                cap_sha = str(tbl_map["capability_catalog"].get("sha256") or "")
+                with _FABRIC_LOCK:
+                    if (
+                        _CACHED_KERNEL_ENTRY is not None
+                        and _CACHED_KERNEL_ENTRY[0] == bundle_id
+                        and _CACHED_KERNEL_ENTRY[1] == cap_sha
+                    ):
+                        return _CACHED_KERNEL_ENTRY[2]
+                loaded_cap = store.load_table("capability_catalog", bundle_id=bundle_id)
+                if "city_pricing_opening_catalog" in tbl_map:
+                    city_doc = store.load_table("city_pricing_opening_catalog", bundle_id=bundle_id)
+                    city_rows = list((city_doc.get("doc") or {}).get("rows") or [])
+        except CatalogError:
+            loaded_cap = None
+
+    if loaded_cap is not None:
+        cap_rows = list((loaded_cap.get("doc") or {}).get("rows") or [])
+        cap_sha = str(loaded_cap.get("sha256") or cap_sha)
+    else:
+        with _FABRIC_LOCK:
+            if _CACHED_KERNEL_ENTRY is not None and _CACHED_KERNEL_ENTRY[0] == "seed_fallback":
+                return _CACHED_KERNEL_ENTRY[2]
+        seed_doc = json.loads(_DEFAULT_SEED_FILE.read_text(encoding="utf-8"))
+        by_t = {t["table"]: t for t in (seed_doc.get("tables") or []) if isinstance(t, dict) and t.get("table")}
+        cap_rows = list((by_t.get("capability_catalog") or {}).get("rows") or [])
+        city_rows = list((by_t.get("city_pricing_opening_catalog") or {}).get("rows") or [])
+        bundle_id = "seed_fallback"
+        cap_sha = hashlib.sha256(
+            json.dumps(cap_rows, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    kernel = FactFabricKernel(
+        cap_rows,
+        bundle_id=bundle_id if bundle_id != "seed_fallback" else "cat_000078_seed0000",
+        content_sha256=cap_sha,
+        city_opening_rows=city_rows,
+        snapshot_pool=_SHARED_SNAPSHOT_POOL,
+    )
+    with _FABRIC_LOCK:
+        _CACHED_KERNEL_ENTRY = (bundle_id, cap_sha, kernel)
+    return kernel
+
+
+async def _resolve_http_transport(
+    kernel: FactFabricKernel, secrets: dict[str, str]
+) -> Any:
+    from catalog_engine.http_transport import FactFabricHttpTransport  # noqa: PLC0415
+
+    sec_fp = hashlib.sha256(
+        json.dumps(secrets, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    cache_key = (kernel.bundle_id, sec_fp)
+    existing = _CACHED_TRANSPORTS.get(cache_key)
+    if existing is not None:
+        return existing
+
+    while len(_CACHED_TRANSPORTS) >= 4:
+        _, victim = _CACHED_TRANSPORTS.popitem()
+        if hasattr(victim, "aclose"):
+            try:
+                await victim.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+    transport = FactFabricHttpTransport(
+        kernel.caps, secrets=secrets, city_dict=kernel.city_dict
+    )
+    _CACHED_TRANSPORTS[cache_key] = transport
+    return transport
+
+
+def invoke_fact_fabric(
+    storage: Any,
+    params: dict[str, Any],
+    *,
+    credentials: dict[str, Any] | None = None,
+    transport_override: Any = None,
+) -> dict[str, Any]:
+    """Execute a `locate-query-request/v2` graph request on the persistent async loop."""
+    pinned_bundle = str(params.get("bundle_id") or "").strip() or None
+    kernel = _get_or_build_fabric_kernel(storage, pinned_bundle_id=pinned_bundle)
+
+    raw_req = params.get("request_json")
+    try:
+        req_obj = _parse_json(raw_req, "request_json", allow_none=False, expect=dict)
+    except CatalogError as exc:
+        return kernel._rejected_envelope({}, exc.code, int(time.time() * 1000))
+
+    raw_snap = params.get("anchor_snapshot_json")
+    if raw_snap is not None and not (isinstance(raw_snap, str) and not raw_snap.strip()):
+        try:
+            snap_obj = _parse_json(raw_snap, "anchor_snapshot_json", allow_none=True, expect=dict)
+            if isinstance(snap_obj, dict) and "anchor_snapshot" not in req_obj:
+                req_obj = dict(req_obj, anchor_snapshot=snap_obj)
+        except CatalogError:
+            return kernel._rejected_envelope(
+                req_obj, "ANCHOR_SNAPSHOT_INVALID", int(time.time() * 1000)
+            )
+
+    evict_hid = str(params.get("evict_handle_capability_id") or "").strip()
+    if evict_hid:
+        subj_ref = str(
+            ((req_obj.get("subject") or {}) if isinstance(req_obj.get("subject"), dict) else {}).get(
+                "fetch_key_ref"
+            )
+            or ""
+        ).strip()
+        if subj_ref:
+            kernel.evict_on_write_handle(subj_ref, evict_hid)
+
+    secrets = _collect_fabric_secrets(params, credentials)
+
+    async def _coro() -> dict[str, Any]:
+        transport = transport_override
+        if transport is None:
+            transport = await _resolve_http_transport(kernel, secrets)
+        ans = await kernel.execute(req_obj, transport)
+        prov = ans.get("provider")
+        if isinstance(prov, dict):
+            for pk in ("app_id", "workflow_id", "workflow_run_id"):
+                pv = params.get(pk)
+                if isinstance(pv, str) and pv.strip() and not pv.strip().startswith("{{#"):
+                    prov[pk] = pv.strip()[:64]
+        return ans
+
+    with _FABRIC_EXEC_LOCK:
+        loop = _get_fabric_loop()
+        return loop.run_until_complete(asyncio.wait_for(_coro(), timeout=45.0))

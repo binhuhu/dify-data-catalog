@@ -2,25 +2,73 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from copy import deepcopy
+import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 
 from catalog_engine.store import CatalogError, CatalogStore, _require, row_key_tuple
 
 MAX_QUERY_ROWS = 500
+MAX_SQLITE_CACHE_ENTRIES = 32
 _SQL_ALLOWED_ACTIONS = {
     sqlite3.SQLITE_SELECT,
     sqlite3.SQLITE_READ,
     sqlite3.SQLITE_FUNCTION,
     getattr(sqlite3, "SQLITE_RECURSIVE", 33),
 }
-_TABLE_REF_RE = re.compile(
-    r"\b(?:FROM|JOIN)\s+`?\"?([a-z][a-z0-9_]{0,63})`?\"?", re.IGNORECASE
-)
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _sqlite_authorizer(
+    action_code: int,
+    _a: str | None,
+    _b: str | None,
+    _c: str | None,
+    _d: str | None,
+) -> int:
+    return (
+        sqlite3.SQLITE_OK
+        if action_code in _SQL_ALLOWED_ACTIONS
+        else sqlite3.SQLITE_DENY
+    )
+
+
+class _CachedSqliteDb:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        bundle_id: str | None,
+        revisions_digest: str,
+        loaded_receipts: dict[str, str],
+    ) -> None:
+        self.conn = conn
+        self.bundle_id = bundle_id
+        self.revisions_digest = revisions_digest
+        self.loaded_receipts = dict(loaded_receipts)
+        self.lock = threading.Lock()
+
+
+_SQLITE_CACHE_LOCK = threading.RLock()
+_SQLITE_DB_CACHE: OrderedDict[tuple[str | None, str], _CachedSqliteDb] = OrderedDict()
+SQLITE_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0, "builds": 0}
+
+
+def clear_sqlite_cache() -> None:
+    with _SQLITE_CACHE_LOCK:
+        entries = list(_SQLITE_DB_CACHE.values())
+        _SQLITE_DB_CACHE.clear()
+        SQLITE_CACHE_STATS["hits"] = 0
+        SQLITE_CACHE_STATS["misses"] = 0
+        SQLITE_CACHE_STATS["builds"] = 0
+    for item in entries:
+        with item.lock:
+            item.conn.close()
 
 
 def lookup_row(
@@ -173,6 +221,90 @@ def _to_sqlite_val(val: Any, ctype: str) -> Any:
     return val
 
 
+def _get_or_build_sqlite_db(
+    store: CatalogStore,
+    load_names: list[str],
+    eff_bundle: str | None,
+    table_sha_map: dict[str, str],
+) -> _CachedSqliteDb:
+    for tname in load_names:
+        if tname not in table_sha_map:
+            t_doc = store.load_table(tname, bundle_id=eff_bundle)
+            table_sha_map[tname] = str(
+                t_doc.get("sha256") or t_doc.get("content_sha256") or ""
+            )
+
+    revisions_digest = hashlib.sha256(
+        "|".join(f"{t}:{table_sha_map[t]}" for t in sorted(load_names)).encode("utf-8")
+    ).hexdigest()
+    cache_key = (eff_bundle, revisions_digest)
+
+    with _SQLITE_CACHE_LOCK:
+        cached = _SQLITE_DB_CACHE.get(cache_key)
+        if cached is not None:
+            _SQLITE_DB_CACHE.move_to_end(cache_key)
+            SQLITE_CACHE_STATS["hits"] += 1
+            return cached
+        SQLITE_CACHE_STATS["misses"] += 1
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    loaded_receipts: dict[str, str] = {}
+    resolved_bundle = eff_bundle
+    try:
+        for tname in load_names:
+            loaded = store.load_table(tname, bundle_id=resolved_bundle)
+            resolved_bundle = loaded["bundle_id"]
+            loaded_receipts[tname] = loaded["sha256"]
+            doc = loaded["doc"]
+            col_names = list(doc["columns"].keys())
+            col_defs = ", ".join(
+                f'"{c}" {_sqlite_col_type(doc["columns"][c]["type"])}'
+                for c in col_names
+            )
+            conn.execute(f'CREATE TABLE "{tname}" ({col_defs})')
+            if doc["rows"]:
+                placeholders = ", ".join("?" for _ in col_names)
+                col_list = ", ".join(f'"{c}"' for c in col_names)
+                conn.executemany(
+                    f'INSERT INTO "{tname}" ({col_list}) VALUES ({placeholders})',
+                    [
+                        tuple(
+                            _to_sqlite_val(r.get(c), doc["columns"][c]["type"])
+                            for c in col_names
+                        )
+                        for r in doc["rows"]
+                    ],
+                )
+        conn.commit()
+        conn.execute("PRAGMA query_only = ON")
+        conn.set_authorizer(_sqlite_authorizer)
+    except Exception:
+        conn.close()
+        raise
+
+    entry = _CachedSqliteDb(conn, resolved_bundle, revisions_digest, loaded_receipts)
+    evicted: list[_CachedSqliteDb] = []
+    winner = entry
+    with _SQLITE_CACHE_LOCK:
+        SQLITE_CACHE_STATS["builds"] += 1
+        existing = _SQLITE_DB_CACHE.get((resolved_bundle, revisions_digest))
+        if existing is not None:
+            _SQLITE_DB_CACHE.move_to_end((resolved_bundle, revisions_digest))
+            winner = existing
+        else:
+            _SQLITE_DB_CACHE[(resolved_bundle, revisions_digest)] = entry
+            while len(_SQLITE_DB_CACHE) > MAX_SQLITE_CACHE_ENTRIES:
+                _, old = _SQLITE_DB_CACHE.popitem(last=False)
+                evicted.append(old)
+    if winner is not entry:
+        conn.close()
+    for old in evicted:
+        with old.lock:
+            old.conn.close()
+    return winner
+
+
 def sql_query(
     store: CatalogStore,
     sql: str,
@@ -203,60 +335,27 @@ def sql_query(
     )
 
     listing = store.list_tables(bundle_id=bundle_id)
-    avail = {t["table"] for t in listing["tables"]}
+    table_sha_map = {t["table"]: str(t["sha256"]) for t in listing["tables"]}
+    avail = set(table_sha_map)
+    avail_by_lower = {k.lower(): k for k in avail}
     if tables:
-        load_names = list(dict.fromkeys(tables))
+        load_names = list(
+            dict.fromkeys(avail_by_lower.get(str(t).lower(), str(t)) for t in tables)
+        )
     else:
-        referenced = _TABLE_REF_RE.findall(clean_sql)
-        load_names = [t for t in dict.fromkeys(referenced) if t in avail]
+        tokens_lower = {tok.lower() for tok in _IDENT_TOKEN_RE.findall(clean_sql)}
+        load_names = sorted(
+            avail_by_lower[tok] for tok in tokens_lower if tok in avail_by_lower
+        )
         if not load_names:
             load_names = sorted(avail)
 
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    loaded_receipts: dict[str, str] = {}
-    eff_bundle = listing["bundle_id"]
-    try:
-        for tname in load_names:
-            loaded = store.load_table(tname, bundle_id=eff_bundle)
-            eff_bundle = loaded["bundle_id"]
-            loaded_receipts[tname] = loaded["sha256"]
-            doc = loaded["doc"]
-            col_names = list(doc["columns"].keys())
-            col_defs = ", ".join(
-                f'"{c}" {_sqlite_col_type(doc["columns"][c]["type"])}'
-                for c in col_names
-            )
-            conn.execute(f'CREATE TABLE "{tname}" ({col_defs})')
-            if doc["rows"]:
-                placeholders = ", ".join("?" for _ in col_names)
-                col_list = ", ".join(f'"{c}"' for c in col_names)
-                conn.executemany(
-                    f'INSERT INTO "{tname}" ({col_list}) VALUES ({placeholders})',
-                    [
-                        tuple(
-                            _to_sqlite_val(r.get(c), doc["columns"][c]["type"])
-                            for c in col_names
-                        )
-                        for r in doc["rows"]
-                    ],
-                )
+    db_entry = _get_or_build_sqlite_db(
+        store, load_names, listing["bundle_id"], table_sha_map
+    )
+    lim = max(1, min(int(limit), MAX_QUERY_ROWS))
 
-        # Lock down connection to strictly read-only SELECT / READ / FUNCTION before running user SQL!
-        def _authorizer(
-            action_code: int,
-            _a: str | None,
-            _b: str | None,
-            _c: str | None,
-            _d: str | None,
-        ) -> int:
-            return (
-                sqlite3.SQLITE_OK
-                if action_code in _SQL_ALLOWED_ACTIONS
-                else sqlite3.SQLITE_DENY
-            )
-
-        conn.set_authorizer(_authorizer)
+    with db_entry.lock:
         vm_steps = 0
         deadline = time.perf_counter() + 2.0
 
@@ -265,11 +364,11 @@ def sql_query(
             vm_steps += 10000
             return 1 if (vm_steps > 500000 or time.perf_counter() > deadline) else 0
 
-        conn.set_progress_handler(_progress_guard, 10000)
-        lim = max(1, min(int(limit), MAX_QUERY_ROWS))
+        db_entry.conn.set_progress_handler(_progress_guard, 10000)
         try:
-            cur = conn.execute(clean_sql, params if params is not None else {})
+            cur = db_entry.conn.execute(clean_sql, params if params is not None else {})
             fetched = cur.fetchmany(lim + 1)
+            cur.close()
         except sqlite3.OperationalError as exc:
             if "interrupted" in str(exc).lower():
                 raise CatalogError(
@@ -283,22 +382,22 @@ def sql_query(
             raise CatalogError(
                 "SQL_EXECUTION_REFUSED", f"Read-only SQL query failed: {exc}"
             ) from exc
+        finally:
+            db_entry.conn.set_progress_handler(None, 0)
 
-        truncated = len(fetched) > lim
-        rows_out = [dict(r) for r in fetched[:lim]]
-        return {
-            "status": "SUCCEEDED",
-            "rows": rows_out,
-            "count": len(rows_out),
-            "truncated": truncated,
-            "receipt": {
-                "bundle_id": eff_bundle,
-                "tables_loaded": loaded_receipts,
-            },
-            "latency_ms": round((time.perf_counter() - t0) * 1000, 3),
-        }
-    finally:
-        conn.close()
+    truncated = len(fetched) > lim
+    rows_out = [dict(r) for r in fetched[:lim]]
+    return {
+        "status": "SUCCEEDED",
+        "rows": rows_out,
+        "count": len(rows_out),
+        "truncated": truncated,
+        "receipt": {
+            "bundle_id": db_entry.bundle_id,
+            "tables_loaded": {t: db_entry.loaded_receipts[t] for t in load_names},
+        },
+        "latency_ms": round((time.perf_counter() - t0) * 1000, 3),
+    }
 
 
 def build_reference_snapshot(
