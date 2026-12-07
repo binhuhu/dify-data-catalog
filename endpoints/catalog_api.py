@@ -1,4 +1,4 @@
-"""Full CRUD + Read-Only SQLite + Idempotency HTTP Master Data Service Endpoint for brianhu/data_catalog 1.1.1."""
+"""Full CRUD + Read-Only SQLite + Idempotency HTTP Master Data Service Endpoint for brianhu/data_catalog 1.2.0."""
 
 from __future__ import annotations
 
@@ -135,6 +135,22 @@ class DataCatalogApiEndpoint(Endpoint):
     def _invoke(
         self, r: Request, values: dict[str, Any], settings: dict[str, Any]
     ) -> Response:
+        try:
+            return self._handle(r, settings or {})
+        except Exception:
+            return _json_response(
+                {
+                    "status": "FAILED",
+                    "status_code": 500,
+                    "error": {
+                        "code": "INTERNAL_SERVER_ERROR",
+                        "message": "Internal server error.",
+                    },
+                },
+                500,
+            )
+
+    def _handle(self, r: Request, settings: dict[str, Any]) -> Response:
         path = (r.path or "").rstrip("/")
         storage = self.session.storage
 
