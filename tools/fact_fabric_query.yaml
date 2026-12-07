@@ -1,0 +1,235 @@
+identity:
+  name: fact_fabric_query
+  author: brianhu
+  label:
+    en_US: Fact Fabric Async DAG Query
+    zh_Hans: 统一事实取数内核（异步图谱直查）
+description:
+  human:
+    en_US: Execute a locate-query-request/v2 capability graph request in-process over the 14 memory-resident master tables, persistent HTTP Keep-Alive pool, RAM Singleflight cache, and fail-closed ownership & Kleene UNKNOWN gates.
+    zh_Hans: 基于同进程常驻的 14 张主数据表、HTTP Keep-Alive 连接池、进程内 RAM Singleflight 快照池与归属门控，零轮次屏障异步直查全量在线只读能力并输出标准 locate-query/v2 回包（含 >80KB 自动分片 result_parts 与 status_json）。
+  llm: Execute a locate-query-request/v2 request against the unified capability and fact fabric.
+parameters:
+- name: request_json
+  type: string
+  required: true
+  form: llm
+  label:
+    en_US: Request JSON (locate-query-request/v2)
+    zh_Hans: 取数请求 JSON（locate-query-request/v2）
+  human_description:
+    en_US: Standard locate-query-request/v2 JSON payload specifying subject, cutoff_at, reader, optional anchor/targets/requested_infos, and capabilities or read_when.
+    zh_Hans: 标准 locate-query-request/v2 请求 JSON（含 subject、cutoff_at、reader、可选 anchor/targets/requested_infos，以及 capabilities 或 read_when）。
+  llm_description: locate-query-request/v2 JSON string.
+- name: anchor_snapshot_json
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Prefetched anchor snapshot JSON (optional)
+    zh_Hans: 预取锚点快照 JSON（可选）
+  human_description:
+    en_US: Optional pre-verified anchor_snapshot JSON from upstream prefetch to avoid redundant anchor-list fetches.
+    zh_Hans: 可选上游已核验归属的预取锚点快照 JSON（纯英文 snake_case），用于免重复拉取锚点列表。
+  llm_description: Optional anchor_snapshot JSON string.
+- name: bundle_id
+  type: string
+  required: false
+  form: form
+  label:
+    en_US: Pinned catalog bundle ID (optional)
+    zh_Hans: 钉定主数据包号（可选）
+  human_description:
+    en_US: Optional immutable data_catalog bundle_id pin; defaults to current active head bundle.
+    zh_Hans: 可选钉定主数据快照包号；留空默认取当前生效头版。
+  llm_description: Optional pinned bundle_id.
+- name: evict_handle_capability_id
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Evict write-handle capability ID (optional)
+    zh_Hans: 写动作失效驱逐能力号（可选）
+  human_description:
+    en_US: Optional handle_capability_id whose invalidated query snapshots for subject_ref are evicted before executing the query.
+    zh_Hans: 可选写动作处置能力号；传入后先按 INVALIDATES 边驱逐当前主体的关联缓存快照再执行查询。
+  llm_description: Optional write handle capability ID for cache invalidation.
+- name: app_id
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Caller workflow app_id (optional)
+    zh_Hans: 宿主应用 app_id（可选）
+  human_description:
+    en_US: Optional binding to {{#sys.app_id#}} for provider provenance in locate-query/v2.
+    zh_Hans: 可绑定 {{#sys.app_id#}} 写入回执 provider.app_id。
+  llm_description: Optional sys.app_id.
+- name: workflow_id
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Caller workflow_id (optional)
+    zh_Hans: 宿主工作流 workflow_id（可选）
+  human_description:
+    en_US: Optional binding to {{#sys.workflow_id#}} for provider provenance in locate-query/v2.
+    zh_Hans: 可绑定 {{#sys.workflow_id#}} 写入回执 provider.workflow_id。
+  llm_description: Optional sys.workflow_id.
+- name: workflow_run_id
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: Caller workflow_run_id (optional)
+    zh_Hans: 宿主运行号 workflow_run_id（可选）
+  human_description:
+    en_US: Optional binding to {{#sys.workflow_run_id#}} for provider provenance in locate-query/v2.
+    zh_Hans: 可绑定 {{#sys.workflow_run_id#}} 写入回执 provider.workflow_run_id。
+  llm_description: Optional sys.workflow_run_id.
+- name: worksheet_caller
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: WORKSHEET_CALLER (optional env binding)
+    zh_Hans: 工单调用方标识 WORKSHEET_CALLER（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.WORKSHEET_CALLER#}}; overrides empty provider credential.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.WORKSHEET_CALLER#}}。
+  llm_description: Optional worksheet_caller credential.
+- name: worksheet_auth
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: WORKSHEET_AUTH (optional env binding)
+    zh_Hans: 工单鉴权令牌 WORKSHEET_AUTH（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.WORKSHEET_AUTH#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.WORKSHEET_AUTH#}}。
+  llm_description: Optional worksheet_auth credential.
+- name: worksheet_read
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: WORKSHEET_READ JSON (optional env binding)
+    zh_Hans: 工单读配置 WORKSHEET_READ（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.WORKSHEET_READ#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.WORKSHEET_READ#}}。
+  llm_description: Optional worksheet_read config.
+- name: order_sign_part1
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: ORDER_SIGN_PART1 (optional env binding)
+    zh_Hans: 订单签名段一 ORDER_SIGN_PART1（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.ORDER_SIGN_PART1#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.ORDER_SIGN_PART1#}}。
+  llm_description: Optional order_sign_part1 credential.
+- name: order_sign_part2
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: ORDER_SIGN_PART2 (optional env binding)
+    zh_Hans: 订单签名段二 ORDER_SIGN_PART2（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.ORDER_SIGN_PART2#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.ORDER_SIGN_PART2#}}。
+  llm_description: Optional order_sign_part2 credential.
+- name: track_sign_part1
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: TRACK_SIGN_PART1 (optional env binding)
+    zh_Hans: 轨迹签名段一 TRACK_SIGN_PART1（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.TRACK_SIGN_PART1#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.TRACK_SIGN_PART1#}}。
+  llm_description: Optional track_sign_part1 credential.
+- name: track_sign_part2
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: TRACK_SIGN_PART2 (optional env binding)
+    zh_Hans: 轨迹签名段二 TRACK_SIGN_PART2（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.TRACK_SIGN_PART2#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.TRACK_SIGN_PART2#}}。
+  llm_description: Optional track_sign_part2 credential.
+- name: cashier_es_auth
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: CASHIER_ES_AUTH (optional env binding)
+    zh_Hans: 收银台鉴权令牌 CASHIER_ES_AUTH（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.CASHIER_ES_AUTH#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.CASHIER_ES_AUTH#}}。
+  llm_description: Optional cashier_es_auth credential.
+- name: refund_sign_key
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: REFUND_SIGN_KEY (optional env binding)
+    zh_Hans: 退款签名密钥 REFUND_SIGN_KEY（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.REFUND_SIGN_KEY#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.REFUND_SIGN_KEY#}}。
+  llm_description: Optional refund_sign_key credential.
+- name: easterly_comp_auth
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: EASTERLY_COMP_AUTH (optional env binding)
+    zh_Hans: 赔付鉴权令牌 EASTERLY_COMP_AUTH（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.EASTERLY_COMP_AUTH#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.EASTERLY_COMP_AUTH#}}。
+  llm_description: Optional easterly_comp_auth credential.
+- name: dibot_sign_key
+  type: string
+  required: false
+  form: llm
+  label:
+    en_US: DIBOT_SIGN_KEY (optional env binding)
+    zh_Hans: 开票签名密钥 DIBOT_SIGN_KEY（可选环境变量绑定）
+  human_description:
+    en_US: Optional binding from workflow env {{#env.DIBOT_SIGN_KEY#}}.
+    zh_Hans: 可直接绑定工作流环境变量 {{#env.DIBOT_SIGN_KEY#}}。
+  llm_description: Optional dibot_sign_key credential.
+output_schema:
+  type: object
+  properties:
+    results:
+      type: object
+    status:
+      type: string
+    reads_used:
+      type: number
+    result_json:
+      type: string
+    status_json:
+      type: string
+    result_parts:
+      type: object
+  required:
+  - results
+  - status
+  - reads_used
+  - result_json
+  - status_json
+  - result_parts
+extra:
+  python:
+    source: tools/fact_fabric_query.py
