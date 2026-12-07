@@ -1,22 +1,25 @@
-version: 1.1.1
+version: 1.2.0
 type: plugin
 author: brianhu
 name: data_catalog
 label:
-  en_US: Data Catalog Service
-  zh_Hans: 主数据关系表服务
+  en_US: Data Catalog & Fact Fabric Service
+  zh_Hans: 主数据关系表与统一取数底座服务
 description:
   en_US: >-
-    Zero-DB relational master-data & reference catalog service 1.1.1 over Dify native storage (1 GiB):
-    stores scene intents, product-to-business-mode maps, mode-to-service-channel maps (e.g. M_P_Live_Chat),
-    capability catalogs, and issue identity rules with O(1) lookup, read-only SQLite JOIN queries,
-    isolated per-key uniqueness guard, full CRUD + idempotency HTTP REST Endpoint (dual read/write token security),
-    atomic snapshots, and 1-second rollback.
+    Zero-DB relational master-data & native async Capability/Fact Fabric service 1.2.0 over Dify native storage (1 GiB):
+    governs all 14 enterprise master tables (scene_intent, intent_type_dict, product_business_mode,
+    sub_product_catalog, mode_service_channel, service_channel_catalog, capability_catalog,
+    handle_capability_catalog, issue_identity_rules, supplement_requirements, resource_targets,
+    user_tag_catalog, user_tag_enum_values, city_pricing_opening_catalog) with O(1) lookup, cached read-only SQLite JOIN queries,
+    in-process async DAG capability execution (fact_fabric_query) with HTTP Keep-Alive & RAM Singleflight snapshot pool,
+    non-evicting per-key uniqueness guard, dual-token REST Endpoint, atomic snapshots, and 1s rollback.
   zh_Hans: >-
-    零外部数据库、直跑 Dify 原生 1 GiB 持久化存储的主数据关系表服务 1.1.1：统一承接场景意图、品类业务模式、
-    业务模式服务渠道（如 M_P_Live_Chat）、能力字典、补充材料与 Issue 唯一性口径表，提供主键查询、内存只读
-    SQLite 关联查询、独立分键去重守卫、读写分离鉴权的完整 CRUD REST Endpoint 服务（含建表/增改删行/回滚/唯一键占位与释放）、
-    原子快照发布与 1 秒回滚，与 DMN 策略引擎彻底解耦。
+    零外部数据库、直跑 Dify 原生 1 GiB 持久化存储的主数据关系表与统一异步取数服务 1.2.0：统一承接全量 14 张企业主数据表
+    （场景意图、意图字典、品类业务模式、子品类字典、模式服务渠道、全渠道主表、查询能力表、处置能力表、
+    Issue 唯一性口径、补充材料、承接资源去向、用户标签主表、标签枚举值与全国 371 城计价开城表），提供主键查询、缓存加速的内存只读
+    SQLite 关联查询、同进程异步四边图谱取数内核（fact_fabric_query，内置 HTTP Keep-Alive 连接池与 RAM Singleflight 快照池）、
+    零未过期误删的独立分键幂等守卫、读写分离鉴权 CRUD REST Endpoint、原子快照与 1 秒回滚。
 icon: icon.svg
 resource:
   memory: 268435456
