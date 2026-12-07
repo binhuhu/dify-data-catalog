@@ -492,7 +492,7 @@ from dify_plugin.errors.tool import ToolProviderCredentialValidationError
 r = PluginRegistration(DifyPluginEnv())
 assert r.configuration.author == "brianhu", r.configuration.author
 assert r.configuration.name == "data_catalog", r.configuration.name
-assert r.configuration.version == "1.1.1", r.configuration.version
+assert r.configuration.version == "1.2.0", r.configuration.version
 c = r.tools_configuration[0]
 assert [t.identity.name for t in c.tools] == [
     "catalog_lookup",
@@ -500,10 +500,14 @@ assert [t.identity.name for t in c.tools] == [
     "catalog_schema",
     "catalog_unique_guard",
     "catalog_admin",
+    "fact_fabric_query",
 ]
-# Admin tool locks ALL parameters to form (never llm)
-admin = c.tools[-1]
+# Admin & FactFabric tools lock ALL parameters to form (never llm)
+admin = next(t for t in c.tools if t.identity.name == "catalog_admin")
 assert all(p.form.value == "form" for p in admin.parameters)
+ff_tool = next(t for t in c.tools if t.identity.name == "fact_fabric_query")
+assert {p.name for p in ff_tool.parameters if p.form.value == "form"} == {"bundle_id"}
+assert "request_json" in {p.name for p in ff_tool.parameters if p.form.value == "llm"}
 # Endpoint registered cleanly
 assert len(r.endpoints_configuration) == 1
 assert len(r.endpoints_configuration[0].endpoints) == 14
@@ -1023,3 +1027,537 @@ def test_v111_unique_guard_opportunistic_and_explicit_purge_and_export_cap():
     assert msgs["results"]["omitted_inline_objects"] is True
     assert msgs["results"]["object_count"] == 8
     assert len(msgs["result_json"]) > 1_536 * 1024
+
+
+def test_handle_capability_catalog_gaia_and_optimus_sop_invariants():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from seed_handle_capability_catalog import (
+        build_dmn_capability_catalog_doc,
+        build_handle_capability_catalog,
+        validate_handle_capability_invariants,
+    )
+
+    seed = json.loads(
+        (ROOT / "seeds" / "master_catalog_v1.json").read_text(encoding="utf-8")
+    )
+    assert seed["table_count"] == 14
+    tmap = {t["table"]: t for t in seed["tables"]}
+    assert "capability_catalog" in tmap and "handle_capability_catalog" in tmap
+
+    hdoc = build_handle_capability_catalog()
+    summary = validate_handle_capability_invariants(hdoc, tmap["capability_catalog"])
+    assert summary["total_rows"] == 54
+    assert summary["solution_scope_rows"] == 36
+    assert summary["non_solution_scope_rows"] == 18
+    assert summary["gaia_used_rows"] == 44
+    assert summary["optimus_used_rows"] == 47
+    assert summary["callable_true_rows"] == 0
+
+    dmn_doc = build_dmn_capability_catalog_doc()
+    assert dmn_doc["schema"] == "dmn-json.capability-catalog/v1"
+    assert dmn_doc["table"] == "handle.capability.catalog"
+    assert len(dmn_doc["capabilities"]) == 54
+
+    st = CountingStorage()
+    for t in (tmap["capability_catalog"], hdoc):
+        res = invoke_admin(
+            st,
+            {"op": "TABLE_UPSERT", "actor_id": "brianhu", "payload_json": {"doc": t}},
+        )
+        assert res["status"] == "SUCCEEDED"
+
+    # Query reference_snapshot stays isolated to query capabilities
+    snap = invoke_schema(st, {"op": "REFERENCE_SNAPSHOT"})
+    assert snap["status"] == "SUCCEEDED"
+    assert len(snap["reference_snapshot"]["capabilities"]) == len(
+        tmap["capability_catalog"]["rows"]
+    )
+
+    # Read-only SQLite verifies zero capability_id overlap between query & disposal tables
+    overlap_q = invoke_query(
+        st,
+        {
+            "mode": "SQL",
+            "sql": """
+                SELECT q.capability_id
+                FROM capability_catalog q
+                JOIN handle_capability_catalog h ON q.capability_id = h.capability_id
+            """,
+        },
+    )
+    assert overlap_q["status"] == "SUCCEEDED" and overlap_q["count"] == 0
+
+
+def test_all_13_master_tables_readme_manifest_seed_agreement():
+    import yaml
+
+    seed = json.loads(
+        (ROOT / "seeds" / "master_catalog_v1.json").read_text(encoding="utf-8")
+    )
+    manifest = yaml.safe_load((ROOT / "manifest.yaml").read_text(encoding="utf-8"))
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert str(manifest["version"]) == "1.2.0"
+    assert seed["table_count"] == 14
+    assert len(seed["tables"]) == 14
+
+    expected_14 = {
+        "capability_catalog",
+        "city_pricing_opening_catalog",
+        "handle_capability_catalog",
+        "intent_type_dict",
+        "issue_identity_rules",
+        "mode_service_channel",
+        "product_business_mode",
+        "resource_targets",
+        "scene_intent",
+        "service_channel_catalog",
+        "sub_product_catalog",
+        "supplement_requirements",
+        "user_tag_catalog",
+        "user_tag_enum_values",
+    }
+    seed_names = {t["table"] for t in seed["tables"]}
+    assert seed_names == expected_14
+
+    for tname in expected_14:
+        assert f"`{tname}`" in readme, f"README.md missing `{tname}`"
+        assert tname in manifest["description"]["en_US"], (
+            f"manifest.yaml missing {tname}"
+        )
+
+    st = CountingStorage()
+    for tdoc in seed["tables"]:
+        r = invoke_admin(
+            st,
+            {
+                "op": "TABLE_UPSERT",
+                "actor_id": "brianhu",
+                "payload_json": {"doc": tdoc},
+            },
+        )
+        assert r["status"] == "SUCCEEDED", (tdoc["table"], r)
+    listed = invoke_schema(st, {"op": "LIST_TABLES"})
+    assert listed["status"] == "SUCCEEDED" and len(listed["tables"]) == 14
+
+
+def test_g43_unique_guard_5000_unexpired_locks_never_evicted_and_sqlite_query_cache():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from catalog_engine.query import SQLITE_CACHE_STATS, clear_sqlite_cache, sql_query
+    from catalog_engine.store import CatalogStore
+    from catalog_engine.unique_guard import MAX_INDEX_ENTRIES, UNEXPIRED_EVICTION_GUARD
+
+    assert UNEXPIRED_EVICTION_GUARD is True
+    assert MAX_INDEX_ENTRIES >= 65536
+
+    # 1. Seed expired keys first, then claim 5,000 unexpired active locks (> 4,096 old cap)
+    st = CountingStorage()
+    guard = IssueUniqueGuard(st)
+    for i in range(32):
+        guard.claim(
+            "issue", f"expired-{i}", owner_id=f"EXP-{i}", ttl_seconds=5, now_ts=100.0
+        )
+
+    for i in range(5000):
+        res = guard.claim(
+            "issue",
+            f"active-lock-{i}",
+            owner_id=f"ISS-ACTIVE-{i}",
+            ttl_seconds=7200,
+            now_ts=1000.0,
+        )
+        assert res["claimed"] is True and res["duplicate"] is False
+
+    # Verify 100% of all 5,000 unexpired locks are retained without silent eviction
+    retained = sum(
+        1
+        for i in range(5000)
+        if guard.check("issue", f"active-lock-{i}", now_ts=1500.0)["exists"]
+    )
+    assert retained == 5000
+    dup_first = guard.claim(
+        "issue", "active-lock-0", owner_id="DUP", ttl_seconds=7200, now_ts=1500.0
+    )
+    dup_last = guard.claim(
+        "issue", "active-lock-4999", owner_id="DUP", ttl_seconds=7200, now_ts=1500.0
+    )
+    assert (
+        dup_first["duplicate"] is True
+        and dup_first["existing_record"]["owner_id"] == "ISS-ACTIVE-0"
+    )
+    assert (
+        dup_last["duplicate"] is True
+        and dup_last["existing_record"]["owner_id"] == "ISS-ACTIVE-4999"
+    )
+
+    # 2. Verify read-only SQLite cache keyed by (bundle_id, table_revisions_digest)
+    q_st = CountingStorage()
+    _seed_master_tables(q_st)
+    store = CatalogStore(q_st)
+    clear_sqlite_cache()
+
+    q_sql = """
+        SELECT s.scene_id, m.business_mode, c.channel_code
+        FROM scene_intent s
+        JOIN product_business_mode m ON s.product_code = m.product_code
+        JOIN mode_service_channel c ON m.business_mode = c.business_mode AND s.role = c.role
+        WHERE s.scene_id = :sid AND c.enabled = 1
+    """
+    first_res = sql_query(store, q_sql, params={"sid": "M_P_04_01_01"})
+    assert first_res["status"] == "SUCCEEDED" and first_res["count"] == 1
+    assert SQLITE_CACHE_STATS["builds"] == 1 and SQLITE_CACHE_STATS["hits"] == 0
+
+    def _worker(idx: int) -> str:
+        out = sql_query(store, q_sql, params={"sid": "M_P_04_01_01"})
+        assert out["status"] == "SUCCEEDED" and out["count"] == 1
+        return out["rows"][0]["channel_code"]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        channels = list(pool.map(_worker, range(24)))
+    assert channels == ["M_P_Live_Chat"] * 24
+    assert SQLITE_CACHE_STATS["builds"] == 1
+    assert SQLITE_CACHE_STATS["hits"] == 24
+
+    # Mutating a referenced table advances (bundle_id, table_revisions_digest) and rebuilds cleanly
+    invoke_admin(
+        q_st,
+        {
+            "op": "ROW_UPSERT",
+            "actor_id": "brianhu",
+            "payload_json": {
+                "table": "mode_service_channel",
+                "rows": [
+                    {
+                        "business_mode": "M",
+                        "role": "P",
+                        "channel_code": "M_P_Priority_Chat",
+                        "channel_name": "出行高优在线客服",
+                        "enabled": True,
+                    }
+                ],
+            },
+        },
+    )
+    after_mut = sql_query(store, q_sql, params={"sid": "M_P_04_01_01"})
+    assert after_mut["count"] == 2
+    assert SQLITE_CACHE_STATS["builds"] == 2
+
+
+def test_coupon_provenance_infos_registered_for_sidebar_source_column():
+    """Brian 12-06「如果不是活动领取的券，应该是来源，有购买得来的」: both coupon reads carry the gocoupon provenance fields,
+    named so the sidebar's open-read projection (coupon.<x> -> <x>) feeds its 来源 classifier (source / channel)."""
+    seed = json.loads((ROOT / "seeds" / "master_catalog_v1.json").read_text(encoding="utf-8"))
+    cap = next(t for t in seed["tables"] if t["table"] == "capability_catalog")
+    rows = {r["capability_id"]: r for r in cap["rows"]}
+    want = {"coupon.source": "coupon_source", "coupon.source_render": "coupon_source_render", "coupon.channel": "channel_get",
+            "coupon.activity_id": "activityid", "coupon.batch_name": "batch_name"}
+    for cid, prefix in (("coupon.detail", "info."), ("passenger.coupons.list", "")):
+        defs = {d["info_id"]: d["field"] for d in rows[cid]["info_defs"]}
+        for iid, field in want.items():
+            assert defs.get(iid) == prefix + field, (cid, iid, defs.get(iid))
+            assert iid in rows[cid]["infos"], (cid, iid)
+        assert len(defs) == len(rows[cid]["info_defs"]), f"{cid}: duplicate info_id"
+
+    up_src = (ROOT / "scripts" / "upgrade_capability_catalog_calls.py").read_text(encoding="utf-8")
+    assert '"passenger.coupons.list"' in up_src and '"info.coupon_source"' in up_src and '"coupon_source"' in up_src
+
+
+class StrictDifyStdioMockStorage:
+    """Enforces Dify's hex-encoded stdio JSON frame cap (<= 4 MiB hex) on every set() call."""
+
+    HEX_CAP = 4 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self.data: dict[str, bytes] = {}
+        self.max_raw_bytes = 0
+        self.max_hex_bytes = 0
+        self.sets = 0
+        self.gets = 0
+        self.deletes = 0
+        self.fail_on_prefix: str | None = None
+
+    def exist(self, key: str) -> bool:
+        return key in self.data
+
+    def get(self, key: str) -> bytes:
+        self.gets += 1
+        return self.data[key]
+
+    def set(self, key: str, val: bytes) -> None:
+        raw = (
+            bytes(val)
+            if isinstance(val, (bytes, bytearray))
+            else str(val).encode("utf-8")
+        )
+        hex_str = raw.hex()
+        assert len(hex_str) <= self.HEX_CAP, (
+            f"Dify stdio hex frame cap exceeded for {key}: {len(hex_str)} > {self.HEX_CAP}"
+        )
+        if self.fail_on_prefix and key.startswith(self.fail_on_prefix):
+            raise RuntimeError(f"Simulated Dify StorageInvocationError on {key}")
+        self.sets += 1
+        if len(raw) > self.max_raw_bytes:
+            self.max_raw_bytes = len(raw)
+        if len(hex_str) > self.max_hex_bytes:
+            self.max_hex_bytes = len(hex_str)
+        self.data[key] = raw
+
+    def delete(self, key: str) -> None:
+        self.deletes += 1
+        self.data.pop(key, None)
+
+
+def test_v112_unique_guard_30000_locks_stdio_frame_cap_bucket_capacity_purge_and_legacy_migration():
+    import time
+
+    import pytest
+
+    from catalog_engine.store import CatalogError, canonical_bytes
+    from catalog_engine.unique_guard import (
+        MAX_BUCKET_ENTRIES,
+        MAX_INDEX_ENTRIES,
+        NUM_BUCKETS,
+        UNIQ_BUCKET_PREFIX,
+        UNIQ_INDEX_KEY,
+        UNIQ_META_KEY,
+        UNIQ_PREFIX,
+        _key_hash,
+        clear_unique_guard_cache,
+    )
+
+    assert NUM_BUCKETS == 256 and MAX_BUCKET_ENTRIES == 512
+    assert MAX_INDEX_ENTRIES == 131072
+    clear_unique_guard_cache()
+
+    base_now = round(time.time(), 1)
+
+    # 1. Claim 30,000 unexpired locks under StrictDifyStdioMockStorage -> 100% succeed, max value < 100 KB raw!
+    st_30k = StrictDifyStdioMockStorage()
+    guard_30k = IssueUniqueGuard(st_30k)
+    for i in range(30_000):
+        res = guard_30k.claim(
+            "issue",
+            f"bulk-lock-{i}",
+            owner_id=f"ISS-{i}",
+            ttl_seconds=3600,
+            now_ts=base_now,
+        )
+        assert res["claimed"] is True and res["duplicate"] is False
+
+    assert st_30k.max_raw_bytes < 100 * 1024, (
+        f"Expected max KV raw value < 100 KB, got {st_30k.max_raw_bytes}"
+    )
+    st_stats = guard_30k.stats(now_ts=base_now)
+    assert st_stats["tracked_entries"] == 30_000
+    assert st_stats["nonempty_buckets"] == 256
+    assert guard_30k.check("issue", "bulk-lock-0", now_ts=base_now + 200.0)["exists"] is True
+    assert guard_30k.check("issue", "bulk-lock-29999", now_ts=base_now + 200.0)["exists"] is True
+
+    # 3 (on 30k): Advance clock past TTL and call purge_expired -> all 30,000 keys & 256 buckets cleaned to 0!
+    purged_30k = guard_30k.purge_expired(limit=MAX_INDEX_ENTRIES, now_ts=base_now + 5000.0)
+    assert purged_30k["purged"] == 30_000
+    assert purged_30k["remaining_tracked"] == 0
+    assert [k for k in st_30k.data if k.startswith("cat:v1:uniq")] == []
+
+    # 2. Fill a single bucket ("00") to MAX_BUCKET_ENTRIES (512 colliding keys) -> 513th rejected cleanly!
+    colliding_keys: list[str] = []
+    probe = 0
+    while len(colliding_keys) < MAX_BUCKET_ENTRIES + 1:
+        cand = f"collide-{probe}"
+        if _key_hash(cand)[:2] == "00":
+            colliding_keys.append(cand)
+        probe += 1
+
+    st_bkt = StrictDifyStdioMockStorage()
+    guard_bkt = IssueUniqueGuard(st_bkt)
+    for idx, ck in enumerate(colliding_keys[:MAX_BUCKET_ENTRIES]):
+        r = guard_bkt.claim(
+            "issue", ck, owner_id=f"COL-{idx}", ttl_seconds=3600, now_ts=base_now
+        )
+        assert r["claimed"] is True and r["bucket"] == "00"
+
+    assert st_bkt.max_raw_bytes < 100 * 1024
+    overflow_key = colliding_keys[MAX_BUCKET_ENTRIES]
+    overflow_skey, _ = IssueUniqueGuard._storage_key("issue", overflow_key)
+
+    with pytest.raises(CatalogError) as exc_info:
+        guard_bkt.claim(
+            "issue", overflow_key, owner_id="OVERFLOW", ttl_seconds=3600, now_ts=base_now
+        )
+    assert exc_info.value.code == "UNIQUE_GUARD_CAPACITY"
+
+    # Dispatcher also returns clean FAILED envelope without uncaught crash
+    disp_err = invoke_unique_guard(
+        st_bkt,
+        {
+            "op": "CLAIM",
+            "namespace": "issue",
+            "unique_key": overflow_key,
+            "ttl_seconds": 3600,
+        },
+    )
+    assert (
+        disp_err["status"] == "FAILED"
+        and disp_err["error"]["code"] == "UNIQUE_GUARD_CAPACITY"
+    )
+
+    # Zero untracked orphan skey written to storage, and zero evicted unexpired locks!
+    assert overflow_skey not in st_bkt.data
+    active_lock_keys = [k for k in st_bkt.data if k.startswith(UNIQ_PREFIX)]
+    assert len(active_lock_keys) == MAX_BUCKET_ENTRIES
+    assert all(
+        guard_bkt.check("issue", ck, now_ts=base_now)["exists"] is True
+        for ck in colliding_keys[:MAX_BUCKET_ENTRIES]
+    )
+
+    # Verify rollback if bucket save throws mid-claim: zero orphan skey left behind!
+    st_fail = StrictDifyStdioMockStorage()
+    guard_fail = IssueUniqueGuard(st_fail)
+    st_fail.fail_on_prefix = UNIQ_BUCKET_PREFIX
+    fail_skey, _ = IssueUniqueGuard._storage_key("issue", "rollback-me")
+    with pytest.raises(CatalogError) as fail_exc:
+        guard_fail.claim("issue", "rollback-me", ttl_seconds=3600, now_ts=base_now)
+    assert fail_exc.value.code == "STORE_IO_ERROR"
+    assert fail_skey not in st_fail.data
+
+    # Clean full-bucket storage past TTL as well -> zero orphan keys left
+    purged_bkt = guard_bkt.purge_expired(limit=MAX_INDEX_ENTRIES, now_ts=base_now + 5000.0)
+    assert (
+        purged_bkt["purged"] == MAX_BUCKET_ENTRIES
+        and purged_bkt["remaining_tracked"] == 0
+    )
+    assert len(st_bkt.data) == 0
+
+    # 4. Seed legacy monolithic cat:v1:uniq_idx -> verify seamless lazy migration & deletion of legacy key!
+    st_leg = StrictDifyStdioMockStorage()
+    legacy_idx: dict[str, float] = {}
+    for i in range(15):
+        ukey = f"legacy-key-{i}"
+        skey, kh = IssueUniqueGuard._storage_key("issue", ukey)
+        exp_ts = 900.0 if i < 5 else 3600.0  # 5 expired + 10 unexpired at t=1000
+        rec = {
+            "namespace": "issue",
+            "key_sha256": kh,
+            "owner_id": f"LEG-{i}",
+            "metadata": {},
+            "created_at": "2026-12-06T00:00:00Z",
+            "created_at_ts": 500.0,
+            "expires_at_ts": exp_ts,
+            "ttl_seconds": int(exp_ts - 500.0),
+        }
+        st_leg.set(skey, canonical_bytes(rec))
+        legacy_idx[skey] = exp_ts
+    st_leg.set(UNIQ_INDEX_KEY, json.dumps(legacy_idx).encode("utf-8"))
+    assert UNIQ_INDEX_KEY in st_leg.data
+
+    guard_leg = IssueUniqueGuard(st_leg)
+    leg_stats = guard_leg.stats(now_ts=1000.0)
+    assert UNIQ_INDEX_KEY not in st_leg.data
+    assert UNIQ_META_KEY in st_leg.data
+    assert any(k.startswith(UNIQ_BUCKET_PREFIX) for k in st_leg.data)
+    assert leg_stats["tracked_entries"] == 15
+
+    # Active legacy locks remain protected; expired legacy locks purge cleanly!
+    assert guard_leg.check("issue", "legacy-key-10", now_ts=1000.0)["exists"] is True
+    dup_leg = guard_leg.claim("issue", "legacy-key-10", owner_id="NEW", now_ts=1000.0)
+    assert (
+        dup_leg["duplicate"] is True
+        and dup_leg["existing_record"]["owner_id"] == "LEG-10"
+    )
+    assert dup_leg["opportunistically_purged"] == 5
+    assert guard_leg.stats(now_ts=1000.0)["tracked_entries"] == 10
+    assert guard_leg.release("issue", "legacy-key-10")["released"] is True
+    assert guard_leg.stats(now_ts=1000.0)["tracked_entries"] == 9
+
+
+def test_v112_sql_query_comma_join_uppercase_table_names_and_sha_map_backfill():
+    from catalog_engine.query import (
+        _get_or_build_sqlite_db,
+        clear_sqlite_cache,
+        sql_query,
+    )
+    from catalog_engine.store import CatalogStore
+
+    clear_sqlite_cache()
+    st = CountingStorage()
+    for tname, col_name, rows in (
+        ("t_a", "v", [{"id": "1", "v": "alpha"}, {"id": "2", "v": "beta"}]),
+        ("t_b", "w", [{"id": "1", "w": "one"}, {"id": "2", "w": "two"}]),
+        ("t_unused", "z", [{"id": "1", "z": "skip"}]),
+    ):
+        r = invoke_admin(
+            st,
+            {
+                "op": "TABLE_UPSERT",
+                "actor_id": "brianhu",
+                "payload_json": {
+                    "doc": {
+                        "schema": "data-catalog.table/v1",
+                        "table": tname,
+                        "primary_key": ["id"],
+                        "columns": {
+                            "id": {"type": "string", "required": True},
+                            col_name: {"type": "string", "required": True},
+                        },
+                        "rows": rows,
+                    }
+                },
+            },
+        )
+        assert r["status"] == "SUCCEEDED", r
+
+    store = CatalogStore(st)
+
+    # 1. Comma-join `FROM t_a a, t_b b` loads ONLY t_a and t_b (not t_unused)
+    comma_res = sql_query(
+        store,
+        "SELECT a.v, b.w FROM t_a a, t_b b WHERE a.id = b.id ORDER BY a.id",
+    )
+    assert comma_res["status"] == "SUCCEEDED" and comma_res["count"] == 2
+    assert comma_res["rows"] == [
+        {"v": "alpha", "w": "one"},
+        {"v": "beta", "w": "two"},
+    ]
+    assert set(comma_res["receipt"]["tables_loaded"]) == {"t_a", "t_b"}
+
+    # 2. Uppercase table reference `JOIN T_B` resolves case-insensitively to t_b
+    upper_res = sql_query(
+        store,
+        "SELECT a.v, b.w FROM t_a a JOIN T_B b ON a.id = b.id WHERE a.id = :id",
+        params={"id": "2"},
+    )
+    assert upper_res["status"] == "SUCCEEDED" and upper_res["rows"] == [
+        {"v": "beta", "w": "two"}
+    ]
+    assert set(upper_res["receipt"]["tables_loaded"]) == {"t_a", "t_b"}
+
+    # 3. Direct `_get_or_build_sqlite_db` with missing/empty `table_sha_map` backfills digests without KeyError
+    listing = store.list_tables()
+    partial_sha_map: dict[str, str] = {}
+    db_entry = _get_or_build_sqlite_db(
+        store, ["t_a", "t_b"], listing["bundle_id"], partial_sha_map
+    )
+    assert set(partial_sha_map) == {"t_a", "t_b"}
+    assert all(len(sha) == 64 for sha in partial_sha_map.values())
+    assert db_entry.loaded_receipts == partial_sha_map
+
+
+def test_coupon_detail_uses_getCoupon_by_cid_not_getCouponByOid() -> None:
+    seed_path = Path(__file__).resolve().parents[1] / "seeds" / "master_catalog_v1.json"
+    seed = json.loads(seed_path.read_text(encoding="utf-8"))
+    caps = {
+        r["capability_id"]: r
+        for r in next(t["rows"] for t in seed["tables"] if t["table"] == "capability_catalog")
+    }
+    cd = caps["coupon.detail"]
+    call = cd["service"]["call"]
+    assert call["host_path"].endswith("/couponinterface/getCoupon"), call["host_path"]
+    assert call["request"]["query"].get("cid") == "$couponId"
+    assert call["request"]["query"].get("pid") == "$passengerId"
+    assert cd["service"]["channels"].get("SOLUTION") == "WIRED"
+    cb = caps["coupon_batch.detail"]
+    assert cb["service"]["call"]["request"]["query"].get("lang") == "zh-CN"
+    assert cb["service"]["channels"].get("SOLUTION") == "WIRED"
+    assert caps["order.detail"]["service"]["channels"].get("SOLUTION") == "WIRED"
+
