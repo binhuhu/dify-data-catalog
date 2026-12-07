@@ -2,11 +2,11 @@ identity:
   author: brianhu
   name: data_catalog
   label:
-    en_US: Data Catalog Service
-    zh_Hans: 主数据关系表服务 1.1
+    en_US: Data Catalog & Fact Fabric Service
+    zh_Hans: 主数据关系表与统一取数底座服务 1.2
   description:
-    en_US: Zero-DB relational master-data & reference catalog service over Dify native storage.
-    zh_Hans: 零外部数据库、基于 Dify 原生持久化存储的主数据关系表服务（与 DMN 策略引擎物理拆解）。
+    en_US: Zero-DB relational master-data & native async Capability/Fact Fabric execution service over Dify native storage.
+    zh_Hans: 零外部数据库、基于 Dify 原生持久化存储的 14 张主数据关系表与统一异步事实取数内核服务。
   icon: icon.svg
   tags:
   - utilities
@@ -23,12 +23,79 @@ credentials_for_provider:
     help:
       en_US: "Optional lower-case 36-char app ID. When configured, catalog_admin write ops are restricted strictly to this app."
       zh_Hans: "可选小写 36 位应用编号。配置后仅该应用可执行建表/改行/回滚/导入写操作；留空则允许所有应用调试。"
+  worksheet_caller:
+    type: secret-input
+    required: false
+    label:
+      en_US: "WORKSHEET_CALLER (optional)"
+      zh_Hans: "工单调用方标识 WORKSHEET_CALLER（可选）"
+  worksheet_auth:
+    type: secret-input
+    required: false
+    label:
+      en_US: "WORKSHEET_AUTH (optional)"
+      zh_Hans: "工单鉴权令牌 WORKSHEET_AUTH（可选）"
+  worksheet_read:
+    type: secret-input
+    required: false
+    label:
+      en_US: "WORKSHEET_READ (optional)"
+      zh_Hans: "工单读配置 WORKSHEET_READ（可选）"
+  order_sign_part1:
+    type: secret-input
+    required: false
+    label:
+      en_US: "ORDER_SIGN_PART1 (optional)"
+      zh_Hans: "订单签名段一 ORDER_SIGN_PART1（可选）"
+  order_sign_part2:
+    type: secret-input
+    required: false
+    label:
+      en_US: "ORDER_SIGN_PART2 (optional)"
+      zh_Hans: "订单签名段二 ORDER_SIGN_PART2（可选）"
+  track_sign_part1:
+    type: secret-input
+    required: false
+    label:
+      en_US: "TRACK_SIGN_PART1 (optional)"
+      zh_Hans: "轨迹签名段一 TRACK_SIGN_PART1（可选）"
+  track_sign_part2:
+    type: secret-input
+    required: false
+    label:
+      en_US: "TRACK_SIGN_PART2 (optional)"
+      zh_Hans: "轨迹签名段二 TRACK_SIGN_PART2（可选）"
+  cashier_es_auth:
+    type: secret-input
+    required: false
+    label:
+      en_US: "CASHIER_ES_AUTH (optional)"
+      zh_Hans: "收银台鉴权令牌 CASHIER_ES_AUTH（可选）"
+  refund_sign_key:
+    type: secret-input
+    required: false
+    label:
+      en_US: "REFUND_SIGN_KEY (optional)"
+      zh_Hans: "退款签名密钥 REFUND_SIGN_KEY（可选）"
+  easterly_comp_auth:
+    type: secret-input
+    required: false
+    label:
+      en_US: "EASTERLY_COMP_AUTH (optional)"
+      zh_Hans: "赔付鉴权令牌 EASTERLY_COMP_AUTH（可选）"
+  dibot_sign_key:
+    type: secret-input
+    required: false
+    label:
+      en_US: "DIBOT_SIGN_KEY (optional)"
+      zh_Hans: "开票签名密钥 DIBOT_SIGN_KEY（可选）"
 tools:
 - tools/catalog_lookup.yaml
 - tools/catalog_query.yaml
 - tools/catalog_schema.yaml
 - tools/catalog_unique_guard.yaml
 - tools/catalog_admin.yaml
+- tools/fact_fabric_query.yaml
 extra:
   python:
     source: provider/data_catalog.py
