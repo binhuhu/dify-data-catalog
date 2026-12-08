@@ -37,7 +37,16 @@ MAX_ITEMS = 20
 _DIGITS_RE = re.compile(r"^[1-9][0-9]{0,31}$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _LONG_DIGITS_RE = re.compile(r"[0-9]{15}")
-_SCRUB_11_RE = re.compile(r"(?<![0-9a-fA-F-])\d{11,}(?![0-9a-fA-F-])")
+_PII_CARD_OR_PHONE_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d{17}[\dXx]|\d{11,})(?![0-9A-Za-z])")
+_FREE_TEXT_PII_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d{17}[\dXx]|1[3-9]\d{9})(?![0-9A-Za-z])")
+_EXPLICIT_PII_KEY_RE = re.compile(
+    r"(?:^|[._])(?:[a-z0-9_]*_)?(?:phone|phone_no|phone_num|mobile|tel|telephone|contact|contact_phone|contact_tel|id_card|idcard|cert_no|bank_card|card_no|account_no)$",
+    re.IGNORECASE,
+)
+_BUSINESS_ID_KEY_RE = re.compile(
+    r"(?:^|[._])(?:id|ids|uid|pid|oid|xid|rid|batchid|batch_id|orderid|order_id|order_ids|couponid|coupon_id|coupon_ids|estimate_id|application_id|out_order_id|out_trade_id|out_trade_no|order_no|serial_no|trade_no|titan_id|trace_id|traceid|deduct_coupon_id|pay_order_id|bill_id|activity_id|activityid|act_id|worksheet_id|worksheet_ids|case_id|case_ids|driver_id|rule_id|dict_id|code|no|time|ts|epoch)$",
+    re.IGNORECASE,
+)
 _SOURCE_PERSONAL_RE = re.compile(
     r"(phone|mobile|tel|name|nick|addr|address|lat|lng|lon|coord|poi|place|starting|dest|from_|to_|id_?card|cert|passport|email|plate|car_no|license)",
     re.IGNORECASE,
@@ -121,13 +130,34 @@ PLUTUS_COMBO_LABELS: dict[str, str] = {
 }
 
 _ORDER_MOMENTS: list[tuple[str, tuple[str, ...]]] = [
-    ("created", ("new_time",)),
+    ("created", ("new_time", "create_time")),
     ("accepted", ("assigned_time", "strive_time")),
     ("arrived", ("arrive_time", "prepared_time")),
     ("started", ("begin_charge_time", "begun_time")),
     ("finished", ("finish_time", "finished_time")),
     ("cancelled", ("cancelled_time",)),
 ]
+_ORDER_POINT_SPECS: list[tuple[str, tuple[tuple[str, str], ...]]] = [
+    ("start", (("starting_lat", "starting_lng"), ("start_lat", "start_lng"))),
+    ("dest", (("dest_lat", "dest_lng"), ("destination_lat", "destination_lng"))),
+    ("accept", (("assigned_lat", "assigned_lng"),)),
+    ("arrive", (("prepared_lat", "prepared_lng"), ("arrive_lat", "arrive_lng"))),
+    ("begin", (("begin_charge_lat", "begin_charge_lng"), ("begun_lat", "begun_lng"))),
+    ("end", (("end_charge_lat", "end_charge_lng"), ("finished_lat", "finished_lng"), ("end_lat", "end_lng"))),
+    ("cancel", (("cancelled_lat", "cancelled_lng"), ("cancel_lat", "cancel_lng"))),
+]
+_TRACK_TIME_KEYS: tuple[str, ...] = (
+    "timestamp",
+    "time",
+    "ts",
+    "gpsTime",
+    "gps_time",
+    "locTime",
+    "loc_time",
+    "locationTime",
+    "create_time",
+)
+_MAX_TRACK_POINTS = 240
 _ORDER_AMOUNT_KEYS = ("total_fee", "pre_total_fee", "cap_price", "is_pay", "local_currency")
 
 
@@ -177,13 +207,43 @@ def _safe_yuan(fen: Any) -> float:
         return 0.0
 
 
-def _scrub_11(val: Any) -> str:
+def is_explicit_pii_field_key(field_key: str) -> bool:
+    if not field_key:
+        return False
+    low = field_key.lower()
+    if low.endswith(("_count", "_times", "_turns", "_time", "_ts")):
+        return False
+    return bool(_EXPLICIT_PII_KEY_RE.search(field_key))
+
+
+def is_business_id_field_key(field_key: str) -> bool:
+    if not field_key or is_explicit_pii_field_key(field_key):
+        return False
+    return bool(_BUSINESS_ID_KEY_RE.search(field_key))
+
+
+def _scrub_11(val: Any, *, field_key: str = "", force_mask: bool = False) -> Any:
+    if isinstance(val, Mapping):
+        return {
+            str(dk): _scrub_11(dv, field_key=str(dk), force_mask=force_mask)
+            for dk, dv in val.items()
+        }
+    if isinstance(val, list):
+        return [_scrub_11(x, field_key=field_key, force_mask=force_mask) for x in val]
     s = "" if val is None else str(val)
-    return _SCRUB_11_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", s)
+    if not s:
+        return ""
+    if force_mask or is_explicit_pii_field_key(field_key):
+        if len(s) >= 11 and (s.isdigit() or re.fullmatch(r"\d{17}[\dXx]", s)):
+            return f"尾号{s[-4:]}"
+        return _PII_CARD_OR_PHONE_TOKEN_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", s)
+    if is_business_id_field_key(field_key):
+        return s
+    return _FREE_TEXT_PII_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", s)
 
 
-def _s_str(val: Any, lim: int = 120) -> str:
-    return _scrub_11(val)[:lim]
+def _s_str(val: Any, lim: int = 120, *, field_key: str = "") -> str:
+    return _scrub_11(val, field_key=field_key)[:lim]
 
 
 def _pick_list(d: Mapping[str, Any], keys: list[str] | tuple[str, ...]) -> list[Any]:
@@ -270,6 +330,353 @@ def _infer_order_status_int(raw_row: Mapping[str, Any], status_text: str | None)
             return 2
         return 5
     return None
+
+
+def _js_round_int(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+def _coord_deg(val: Any, limit: float) -> float | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        n = float(val) if isinstance(val, (int, float)) else float(str(val).strip())
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(n):
+        return None
+    deg = (n / 100000.0) if abs(n) > 1000.0 else n
+    if 0.01 < abs(deg) <= limit:
+        return deg
+    return None
+
+
+def _e4_point(lat_raw: Any, lng_raw: Any) -> list[int] | None:
+    lat_deg = _coord_deg(lat_raw, 90.0)
+    lng_deg = _coord_deg(lng_raw, 180.0)
+    if lat_deg is None or lng_deg is None:
+        return None
+    return [_js_round_int(lat_deg * 10000.0), _js_round_int(lng_deg * 10000.0)]
+
+
+def _planar_distance_m(lat1_deg: float, lng1_deg: float, lat2_deg: float, lng2_deg: float) -> int:
+    cos_lat = math.cos(((lat1_deg + lat2_deg) / 2.0) * math.pi / 180.0)
+    dist_deg = math.sqrt((lat1_deg - lat2_deg) ** 2 + ((lng1_deg - lng2_deg) * cos_lat) ** 2)
+    return _js_round_int(dist_deg * 111000.0)
+
+
+def _extract_order_track_ctx(it: Mapping[str, Any], moments: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Extract PII-free trajectory coordinates (E4 integers), moments, and distance metrics from a raw order item."""
+    eff_moments: dict[str, str] = dict(moments or {})
+    if not eff_moments:
+        for m_key, fields in _ORDER_MOMENTS:
+            for f in fields:
+                tms = parse_wall_ms(it.get(f))
+                if tms is not None:
+                    eff_moments[m_key] = beijing_str(tms)
+                    break
+
+    points: dict[str, list[int]] = {}
+    if isinstance(it.get("points"), Mapping):
+        for pk, pv in it["points"].items():
+            if (
+                isinstance(pv, list)
+                and len(pv) == 2
+                and all(isinstance(c, int) and not isinstance(c, bool) for c in pv)
+            ):
+                points[str(pk)] = [int(pv[0]), int(pv[1])]
+    for p_key, pairs in _ORDER_POINT_SPECS:
+        if p_key in points:
+            continue
+        for la_k, ln_k in pairs:
+            pt = _e4_point(it.get(la_k), it.get(ln_k))
+            if pt is not None:
+                points[p_key] = pt
+                break
+
+    ct = _scalar_text(it.get("coordinate_type"))
+    coord_unverified = bool(ct and ct != "2")
+
+    def _pick_deg_pair(pairs: tuple[tuple[str, str], ...]) -> tuple[float, float] | None:
+        for la_k, ln_k in pairs:
+            la = _coord_deg(it.get(la_k), 90.0)
+            ln = _coord_deg(it.get(ln_k), 180.0)
+            if la is not None and ln is not None:
+                return la, ln
+        return None
+
+    end_to_dest_m: int | None = None
+    if isinstance(it.get("end_to_dest_m"), (int, float)) and not isinstance(it.get("end_to_dest_m"), bool):
+        end_to_dest_m = _js_round_int(float(it["end_to_dest_m"]))
+    elif not coord_unverified:
+        dest_deg = _pick_deg_pair((("dest_lat", "dest_lng"), ("destination_lat", "destination_lng")))
+        end_deg = _pick_deg_pair((("end_charge_lat", "end_charge_lng"), ("finished_lat", "finished_lng"), ("end_lat", "end_lng")))
+        if end_deg is None:
+            bct = _scalar_text(it.get("begin_charge_time")) or eff_moments.get("started") or ""
+            if bct and not bct.startswith(("0000", "1970", "1971")):
+                end_deg = _pick_deg_pair((("cancelled_lat", "cancelled_lng"), ("cancel_lat", "cancel_lng")))
+        if dest_deg is not None and end_deg is not None:
+            end_to_dest_m = _planar_distance_m(dest_deg[0], dest_deg[1], end_deg[0], end_deg[1])
+
+    pre_tot_m: int | float | None = None
+    for pk_dist in ("pre_total_distance_m", "start_dest_distance", "pre_total_distance"):
+        raw_sdd = it.get(pk_dist)
+        if raw_sdd not in (None, "") and not isinstance(raw_sdd, bool):
+            try:
+                f_sdd = float(raw_sdd)
+                if math.isfinite(f_sdd) and f_sdd > 0:
+                    pre_tot_m = int(f_sdd) if f_sdd.is_integer() else f_sdd
+                    break
+            except (ValueError, TypeError):
+                pass
+
+    norm_km: int | float | None = None
+    for nk_dist in ("normal_distance_km", "normal_distance"):
+        raw_ndk = it.get(nk_dist)
+        if raw_ndk not in (None, "") and not isinstance(raw_ndk, bool):
+            try:
+                f_ndk = float(raw_ndk)
+                if math.isfinite(f_ndk) and f_ndk >= 0:
+                    norm_km = int(f_ndk) if f_ndk.is_integer() else f_ndk
+                    break
+            except (ValueError, TypeError):
+                pass
+
+    return {
+        "driver_id": _scalar_text(it.get("driver_id") or it.get("driverId") or it.get("did")),
+        "business_id": _scalar_text(it.get("business_id")),
+        "product_id": _scalar_text(it.get("product_id")),
+        "moments": eff_moments,
+        "points": points,
+        "coord_unverified": coord_unverified,
+        "end_to_dest_m": end_to_dest_m,
+        "pre_total_distance_m": pre_tot_m,
+        "normal_distance_km": norm_km,
+    }
+
+
+def _thin_track_points(pts: list[list[int]], cap: int = _MAX_TRACK_POINTS) -> list[list[int]]:
+    if len(pts) <= cap:
+        return list(pts)
+    out: list[list[int]] = []
+    step = (len(pts) - 1) / float(cap - 1)
+    for i in range(cap):
+        out.append(pts[_js_round_int(i * step)])
+    return out
+
+
+def _parse_track_point_sec(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    m_comp = re.fullmatch(r"(20\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)", s)
+    if m_comp:
+        ms = parse_wall_ms(
+            f"{m_comp.group(1)}-{m_comp.group(2)}-{m_comp.group(3)} {m_comp.group(4)}:{m_comp.group(5)}:{m_comp.group(6)}"
+        )
+        n: float | None = float(ms) if ms is not None else None
+    elif re.fullmatch(r"\d{9,19}(?:\.\d+)?", s):
+        n = float(s)
+    else:
+        ms = parse_wall_ms(s)
+        n = float(ms) if ms is not None else None
+    if n is None or not math.isfinite(n):
+        return None
+    while n > 1e11:
+        n /= 1000.0
+    sec = int(math.floor(n))
+    return sec if 946_684_800 <= sec <= 4_102_444_800 else None
+
+
+def _parse_raw_traj_items(raw_arr: list[Any]) -> list[list[int]]:
+    pts: list[list[int]] = []
+    for p in raw_arr:
+        if not isinstance(p, Mapping):
+            continue
+        if "lat" in p or "latitude" in p or "lng" in p or "longitude" in p:
+            lat_v = p.get("lat") if p.get("lat") is not None else p.get("latitude")
+            lng_v = p.get("lng") if p.get("lng") is not None else p.get("longitude")
+            xy = _e4_point(lat_v, lng_v)
+            if xy is None:
+                continue
+            t_sec: int | None = None
+            for tk in _TRACK_TIME_KEYS:
+                if p.get(tk) is not None:
+                    t_sec = _parse_track_point_sec(p.get(tk))
+                    if t_sec is not None:
+                        break
+            pts.append([xy[0], xy[1], t_sec] if t_sec is not None else xy)
+    if pts and all(len(pt) == 3 for pt in pts):
+        pts.sort(key=lambda pt: pt[2])
+    return pts
+
+
+def normalize_driver_track_response(
+    parsed_body: Any,
+    order_ctx: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None, dict[str, Any]]:
+    """Normalize `queryDriverPositionByDate` (both dict and list `data` shapes) into `TRIP_FACTS` track + 4 derived distance/boarding facts."""
+    raw_arr: list[Any] | None = None
+    pre_windows: Mapping[str, Any] | None = None
+    partial = False
+
+    if isinstance(parsed_body, list):
+        raw_arr = parsed_body
+    elif isinstance(parsed_body, Mapping):
+        errno = parsed_body.get("errno")
+        if errno not in (None, 0, "0"):
+            return False, f"UPSTREAM_ERRNO:{str(errno)[:24]}", {}
+        data_field = parsed_body.get("data")
+        if isinstance(data_field, list):
+            raw_arr = data_field
+        elif isinstance(data_field, Mapping):
+            partial = bool(data_field.get("_track_partial"))
+            if isinstance(data_field.get("_windows"), Mapping):
+                pre_windows = data_field["_windows"]
+            for k_arr in ("driverTraj", "traj", "points", "list"):
+                if isinstance(data_field.get(k_arr), list):
+                    raw_arr = data_field[k_arr]
+                    break
+            if raw_arr is None and pre_windows is None:
+                raw_arr = []
+        elif data_field is None:
+            raw_arr = []
+    if raw_arr is None and pre_windows is None:
+        return False, "TRACK_RESPONSE_SHAPE", {}
+
+    ctx = _extract_order_track_ctx(order_ctx) if isinstance(order_ctx, Mapping) else {
+        "moments": {},
+        "points": {},
+        "coord_unverified": False,
+        "end_to_dest_m": None,
+        "pre_total_distance_m": None,
+        "normal_distance_km": None,
+    }
+    if isinstance(order_ctx, Mapping) and isinstance(order_ctx.get("_track_ctx"), Mapping):
+        sub_ctx = order_ctx["_track_ctx"]
+        for ck in ("moments", "points", "coord_unverified", "end_to_dest_m", "pre_total_distance_m", "normal_distance_km"):
+            if sub_ctx.get(ck) not in (None, {}, ""):
+                ctx[ck] = deepcopy(sub_ctx[ck])
+
+    points: dict[str, list[int]] = dict(ctx.get("points") or {})
+    moments: dict[str, str] = dict(ctx.get("moments") or {})
+    acc_ms = parse_wall_ms(moments.get("accepted"))
+    arr_ms = parse_wall_ms(moments.get("arrived"))
+    beg_ms = parse_wall_ms(moments.get("started"))
+    fin_ms = parse_wall_ms(moments.get("finished"))
+    can_ms = parse_wall_ms(moments.get("cancelled"))
+
+    track_obj: dict[str, dict[str, Any]] = {}
+    if pre_windows is not None:
+        for w_name in ("approach", "trip"):
+            w_info = pre_windows.get(w_name)
+            if not isinstance(w_info, Mapping):
+                continue
+            w_raw_list = w_info.get("raw_items") if isinstance(w_info.get("raw_items"), list) else []
+            if isinstance(w_info.get("pts"), list):
+                w_pts = w_info["pts"]
+            else:
+                parsed_w = _parse_raw_traj_items(w_raw_list)
+                w_from_ms = w_info.get("from_ms")
+                w_to_ms = w_info.get("to_ms")
+                if isinstance(w_from_ms, (int, float)) and isinstance(w_to_ms, (int, float)):
+                    lo_s = int(w_from_ms) // 1000
+                    hi_s = (int(w_to_ms) + 999) // 1000
+                    parsed_w = [
+                        pt for pt in parsed_w if len(pt) < 3 or (lo_s <= pt[2] <= hi_s)
+                    ]
+                w_pts = _thin_track_points(parsed_w, _MAX_TRACK_POINTS)
+            w_status = str(w_info.get("status") or ("OK" if w_pts else "EMPTY"))
+            if w_status not in ("OK", "EMPTY"):
+                partial = True
+            track_obj[w_name] = {
+                "status": w_status,
+                "n_raw": int(w_info.get("n_raw") if isinstance(w_info.get("n_raw"), int) else len(w_raw_list)),
+                "pts": w_pts,
+            }
+    else:
+        parsed_pts = _parse_raw_traj_items(raw_arr or [])
+        n_raw_total = len(raw_arr or [])
+        all_timed = bool(parsed_pts) and all(len(pt) == 3 for pt in parsed_pts)
+        beg_sec = (beg_ms // 1000) if beg_ms is not None else None
+        acc_sec = (acc_ms // 1000) if acc_ms is not None else None
+        end_sec = ((fin_ms or can_ms) // 1000) if (fin_ms or can_ms) is not None else None
+
+        if beg_sec is not None and all_timed:
+            # Check if points fall near the real order window; otherwise keep in trip so synthetic mock fixtures still map to trip
+            lo_bound = (acc_sec if acc_sec is not None else beg_sec) - 3600
+            hi_bound = (end_sec if end_sec is not None else (beg_sec + 86400)) + 3600
+            in_order_band = any(lo_bound <= pt[2] <= hi_bound for pt in parsed_pts)
+            if in_order_band:
+                app_split = min(arr_ms // 1000, beg_sec) if arr_ms is not None else beg_sec
+                app_pts = [pt for pt in parsed_pts if pt[2] < beg_sec and pt[2] <= app_split + 60]
+                trp_pts = [pt for pt in parsed_pts if pt[2] >= beg_sec]
+                if acc_sec is not None or app_pts:
+                    track_obj["approach"] = {
+                        "status": "OK" if app_pts else "EMPTY",
+                        "n_raw": len(app_pts),
+                        "pts": _thin_track_points(app_pts, _MAX_TRACK_POINTS),
+                    }
+                track_obj["trip"] = {
+                    "status": "OK" if trp_pts else "EMPTY",
+                    "n_raw": len(trp_pts),
+                    "pts": _thin_track_points(trp_pts, _MAX_TRACK_POINTS),
+                }
+            else:
+                track_obj["trip"] = {
+                    "status": "OK" if parsed_pts else "EMPTY",
+                    "n_raw": n_raw_total,
+                    "pts": _thin_track_points(parsed_pts, _MAX_TRACK_POINTS),
+                }
+        elif beg_sec is None and acc_sec is not None and can_ms is not None and fin_ms is None:
+            # Cancelled during approach before charging ever began
+            track_obj["approach"] = {
+                "status": "OK" if parsed_pts else "EMPTY",
+                "n_raw": n_raw_total,
+                "pts": _thin_track_points(parsed_pts, _MAX_TRACK_POINTS),
+            }
+        else:
+            if acc_sec is not None and beg_sec is not None:
+                track_obj["approach"] = {"status": "EMPTY", "n_raw": 0, "pts": []}
+            track_obj["trip"] = {
+                "status": "OK" if parsed_pts else "EMPTY",
+                "n_raw": n_raw_total,
+                "pts": _thin_track_points(parsed_pts, _MAX_TRACK_POINTS),
+            }
+
+    trip_pts = list((track_obj.get("trip") or {}).get("pts") or [])
+    has_started_pt = bool(points.get("begin") or len(trip_pts) > 0)
+    end_to_dest_m = ctx.get("end_to_dest_m")
+    if end_to_dest_m is None and not ctx.get("coord_unverified") and isinstance(points.get("dest"), list) and len(points["dest"]) >= 2:
+        end_e4: list[int] | None = None
+        if isinstance(points.get("end"), list) and len(points["end"]) >= 2:
+            end_e4 = points["end"]
+        elif has_started_pt and isinstance(points.get("cancel"), list) and len(points["cancel"]) >= 2:
+            end_e4 = points["cancel"]
+        elif trip_pts and isinstance(trip_pts[-1], list) and len(trip_pts[-1]) >= 2:
+            end_e4 = trip_pts[-1][:2]
+        if end_e4 is not None:
+            d_lat, d_lng = points["dest"][0] / 10000.0, points["dest"][1] / 10000.0
+            e_lat, e_lng = end_e4[0] / 10000.0, end_e4[1] / 10000.0
+            if abs(d_lat) > 0.01 and abs(e_lat) > 0.01:
+                end_to_dest_m = _planar_distance_m(d_lat, d_lng, e_lat, e_lng)
+
+    norm_data: dict[str, Any] = {
+        "data": trip_pts,
+        "has_trip_started_point": has_started_pt,
+        "_points": points,
+        "_track": track_obj,
+        "_track_partial": partial,
+    }
+    if end_to_dest_m is not None:
+        norm_data["end_to_dest_distance_m"] = int(end_to_dest_m)
+    if ctx.get("pre_total_distance_m") is not None:
+        norm_data["pre_total_distance_m"] = ctx["pre_total_distance_m"]
+    if ctx.get("normal_distance_km") is not None:
+        norm_data["normal_distance_km"] = ctx["normal_distance_km"]
+    return True, None, {"errno": 0, "data": norm_data}
 
 
 def project_order_gateway_response(parsed_body: Mapping[str, Any], subject_digits: str = "") -> dict[str, Any]:
@@ -379,6 +786,7 @@ def project_order_gateway_response(parsed_body: Mapping[str, Any], subject_digit
             "recent_order_list_size": str(list_len),
         }
 
+        track_ctx = _extract_order_track_ctx(it, moments)
         row_proj: dict[str, Any] = {
             "ref": oref,
             "order_id": oid_s,
@@ -387,6 +795,7 @@ def project_order_gateway_response(parsed_body: Mapping[str, Any], subject_digit
             "amounts": amounts,
             "raw": safe_raw,
             "data": {k: v for k, v in derived_data.items() if v is not None},
+            "_track_ctx": track_ctx,
         }
         if status_name:
             row_proj["status"] = status_name
@@ -1174,18 +1583,31 @@ def _enrich_by_normalizer(
                 "strategies_table": items[:15],
             }
         city_entry = (city_dict or {}).get(int(cm["area"])) or {}
-        pmask = _safe_int(city_entry.get("pmask") or city_entry.get("product_mask"), 8191)
-        smask = _safe_int(city_entry.get("smask") or city_entry.get("subscene_mask"), 127)
+        if city_entry.get("pmask") is not None or city_entry.get("product_mask") is not None:
+            pmask = _safe_int(city_entry.get("pmask") if city_entry.get("pmask") is not None else city_entry.get("product_mask"), 8191)
+        elif city_entry.get("opened_product_ids") is not None:
+            op_ids = {int(x) for x in str(city_entry.get("opened_product_ids") or "").split(",") if x.strip().isdigit()}
+            pmask = sum((1 << idx) for idx, (p_code, _) in enumerate(PLUTUS_PRODUCTS) if p_code in op_ids)
+        else:
+            pmask = 8191
+        if city_entry.get("smask") is not None or city_entry.get("subscene_mask") is not None:
+            smask = _safe_int(city_entry.get("smask") if city_entry.get("smask") is not None else city_entry.get("subscene_mask"), 127)
+        elif city_entry.get("opened_sub_scenes") is not None:
+            op_subs = {x.strip() for x in str(city_entry.get("opened_sub_scenes") or "").split(",") if x.strip()}
+            smask = sum((1 << idx) for idx, lbl in enumerate(PLUTUS_SUBSCENES) if lbl in op_subs)
+        else:
+            smask = 127
         live_opened = len(items) > 0
         opened_names = [lbl for idx, (p_code, lbl) in enumerate(PLUTUS_PRODUCTS) if (live_opened if p_code == pid else bool(pmask & (1 << idx)))]
         closed_names = [lbl for _, lbl in PLUTUS_PRODUCTS if lbl not in opened_names]
         sub_names = [lbl for idx, lbl in enumerate(PLUTUS_SUBSCENES) if bool(smask & (1 << idx))]
+        raw_zone = city_entry.get("zone") if city_entry.get("zone") not in (None, "") else city_entry.get("fixed_price_zone")
         return {
             "city_area": cm["area"],
             "city_district": cm["district"],
             "city_name": cm["city_name"],
             "city_source": "TARGET_OR_DEFAULT" if pure_af02 else "默认城市",
-            "fixed_price_zone": str(city_entry.get("zone") or ("NONE" if pure_af02 else "非一口价特区")),
+            "fixed_price_zone": str(raw_zone or ("NONE" if pure_af02 else "非一口价特区")),
             "opened_product_count": len(opened_names),
             "opened_product_names": "、".join(opened_names)[:190],
             "closed_product_names": "、".join(closed_names)[:190] if closed_names else "ALL_OPENED",
@@ -2221,6 +2643,7 @@ def preprocess_upstream_response(
     targets_raw: Mapping[str, str] | None = None,
     cutoff_ms: int | None = None,
     city_dict: Mapping[int, dict[str, Any]] | None = None,
+    order_ctx: Mapping[str, Any] | None = None,
     pure_af02: bool = True,
 ) -> tuple[bool, str | None, Any]:
     """Normalize an upstream HTTP response for `FactFabricKernel` extraction.
@@ -2249,9 +2672,11 @@ def preprocess_upstream_response(
     if norm == "CALL_RECORDS" and isinstance(parsed, list):
         parsed = {"errno": 0, "data": parsed}
 
-    # 2) `ORDER_GATEWAY` `passenger.orders.list`: project raw `getOrderList` -> `trip-facts/v1` + `DERIVED_ORDER_ANCHOR` fields
+    # 2) `ORDER_GATEWAY` `passenger.orders.list` & `driver.track_points`
     if auth == "ORDER_GATEWAY" and cid == "passenger.orders.list" and isinstance(parsed, Mapping):
         parsed = project_order_gateway_response(parsed, subject_digits=subject_digits)
+    elif cid == "driver.track_points":
+        return normalize_driver_track_response(parsed, order_ctx=order_ctx)
 
     # 3) Benign empty `errno` envelope conversions (`DIBOT_SIGN`, `EASTERLY_SIGN`, marketing, `U_*`)
     if isinstance(parsed, Mapping):

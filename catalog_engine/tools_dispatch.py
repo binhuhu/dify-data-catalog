@@ -1,8 +1,11 @@
-"""Unified dispatcher for brianhu/data_catalog 1.2.0 tools and Dify HTTP Endpoint."""
+"""Unified dispatcher for brianhu/data_catalog 1.2.1 tools and Dify HTTP Endpoint."""
 
 from __future__ import annotations
 
+import _thread
 import asyncio
+from collections import OrderedDict
+import concurrent.futures
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +13,13 @@ import re
 import threading
 import time
 from typing import Any
+
+try:
+    import gevent as _gevent  # type: ignore[import-untyped]
+    from gevent import monkey as _gevent_monkey  # type: ignore[import-untyped]
+except Exception:  # noqa: BLE001
+    _gevent = None  # type: ignore[assignment]
+    _gevent_monkey = None  # type: ignore[assignment]
 
 from catalog_engine.fact_fabric import (
     EphemeralFactSnapshotPool,
@@ -42,14 +52,41 @@ FACT_FABRIC_SECRET_KEYS: tuple[str, ...] = (
     "dibot_sign_key",
 )
 
-_FABRIC_LOCK = threading.Lock()
-_FABRIC_EXEC_LOCK = threading.Lock()
+def _is_gevent_patched() -> bool:
+    return bool(
+        _gevent is not None
+        and _gevent_monkey is not None
+        and (
+            _gevent_monkey.is_module_patched("_thread")
+            or _gevent_monkey.is_module_patched("threading")
+        )
+    )
+
+
+def _get_native_thread_primitives() -> tuple[Any, Any]:
+    """Return true POSIX/OS `(start_new_thread, allocate_lock)` bypassing gevent's greenlet patch."""
+    if _gevent_monkey is not None:
+        return (
+            _gevent_monkey.get_original("_thread", "start_new_thread"),
+            _gevent_monkey.get_original("_thread", "allocate_lock"),
+        )
+    return _thread.start_new_thread, _thread.allocate_lock
+
+
+_, _INIT_NATIVE_LOCK_FN = _get_native_thread_primitives()
+_FABRIC_LOCK = _INIT_NATIVE_LOCK_FN()
+_FABRIC_LOOP_LOCK = _INIT_NATIVE_LOCK_FN()
+_FABRIC_FALLBACK_EXEC_LOCK = threading.Lock()
 _FABRIC_LOOP: asyncio.AbstractEventLoop | None = None
+_FABRIC_LOOP_RUNNING = False
+_FABRIC_BG_DISABLED = False
+DEFAULT_FABRIC_TIMEOUT_S = 45.0
+_MAX_CACHED_TRANSPORTS = 4
 _SHARED_SNAPSHOT_POOL = EphemeralFactSnapshotPool(
     max_bytes=64 * 1024 * 1024, default_ttl_s=120
 )
-_CACHED_KERNEL_ENTRY: tuple[str, str, FactFabricKernel] | None = None
-_CACHED_TRANSPORTS: dict[tuple[str, str], Any] = {}
+_CACHED_KERNEL_ENTRY: tuple[str, str, str, FactFabricKernel] | None = None
+_CACHED_TRANSPORTS: OrderedDict[tuple[str, str], Any] = OrderedDict()
 _DEFAULT_SEED_FILE = Path(__file__).resolve().parents[1] / "seeds" / "master_catalog_v1.json"
 
 _ADMIN_WRITE_OPS = {
@@ -473,13 +510,106 @@ def invoke_admin(
         return _err(exc)
 
 
+def _ensure_fabric_loop() -> tuple[asyncio.AbstractEventLoop, bool]:
+    """Ensure a persistent detached native OS daemon thread runs `_FABRIC_LOOP.run_forever()`."""
+    global _FABRIC_LOOP, _FABRIC_LOOP_RUNNING, _FABRIC_BG_DISABLED
+    start_native_thread, alloc_native_lock = _get_native_thread_primitives()
+    with _FABRIC_LOOP_LOCK:
+        if (
+            not _FABRIC_BG_DISABLED
+            and _FABRIC_LOOP_RUNNING
+            and _FABRIC_LOOP is not None
+            and not _FABRIC_LOOP.is_closed()
+            and _FABRIC_LOOP.is_running()
+        ):
+            return _FABRIC_LOOP, True
+
+        if _FABRIC_BG_DISABLED:
+            if _FABRIC_LOOP is None or _FABRIC_LOOP.is_closed():
+                _FABRIC_LOOP = asyncio.new_event_loop()
+            return _FABRIC_LOOP, False
+
+        ready_lock = alloc_native_lock()
+        ready_lock.acquire()
+        loop_box: list[asyncio.AbstractEventLoop] = []
+        err_box: list[BaseException] = []
+
+        def _loop_worker() -> None:
+            global _FABRIC_LOOP_RUNNING
+            try:
+                # Instantiate event loop INSIDE the native OS thread so its selector/hub
+                # never binds to gevent's main-thread hub and never sets running_loop on main thread.
+                lp = asyncio.new_event_loop()
+                asyncio.set_event_loop(lp)
+                loop_box.append(lp)
+                _FABRIC_LOOP_RUNNING = True
+                lp.call_soon(ready_lock.release)
+                lp.run_forever()
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+                try:
+                    ready_lock.release()
+                except RuntimeError:
+                    pass
+            finally:
+                _FABRIC_LOOP_RUNNING = False
+
+        try:
+            start_native_thread(_loop_worker, ())
+            if ready_lock.acquire(timeout=2.0):
+                ready_lock.release()
+            if loop_box and not err_box:
+                _FABRIC_LOOP = loop_box[0]
+                return _FABRIC_LOOP, True
+        except (RuntimeError, OSError):
+            pass
+
+        _FABRIC_BG_DISABLED = True
+        _FABRIC_LOOP_RUNNING = False
+        _FABRIC_LOOP = asyncio.new_event_loop()
+        return _FABRIC_LOOP, False
+
+
 def _get_fabric_loop() -> asyncio.AbstractEventLoop:
-    """Return a reusable non-closed event loop without parking `run_forever()` on gevent's OS thread."""
-    global _FABRIC_LOOP
-    with _FABRIC_LOCK:
-        if _FABRIC_LOOP is None or _FABRIC_LOOP.is_closed():
-            _FABRIC_LOOP = asyncio.new_event_loop()
-        return _FABRIC_LOOP
+    """Return the active FactFabric asyncio event loop."""
+    loop, _ = _ensure_fabric_loop()
+    return loop
+
+
+def _run_fabric_coro(coro: Any, *, timeout_s: float = DEFAULT_FABRIC_TIMEOUT_S) -> dict[str, Any]:
+    """Submit `coro` to the background native asyncio thread and wait cooperatively under gevent."""
+    loop, is_bg = _ensure_fabric_loop()
+    if is_bg:
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        if _is_gevent_patched():
+            deadline = time.monotonic() + timeout_s
+            delay = 0.0005
+            while not fut.done():
+                if time.monotonic() >= deadline:
+                    fut.cancel()
+                    raise TimeoutError("RUN_BUDGET_EXCEEDED")
+                _gevent.sleep(delay)
+                if delay < 0.005:
+                    delay = min(0.005, delay * 1.5)
+            return fut.result(timeout=0)
+        try:
+            return fut.result(timeout=timeout_s)
+        except concurrent.futures.TimeoutError as exc:
+            fut.cancel()
+            raise TimeoutError("RUN_BUDGET_EXCEEDED") from exc
+
+    with _FABRIC_FALLBACK_EXEC_LOCK:
+        return loop.run_until_complete(asyncio.wait_for(coro, timeout=timeout_s))
+
+
+def _inject_provider_sys_ids(ans: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    prov = ans.get("provider")
+    if isinstance(prov, dict):
+        for pk in ("app_id", "workflow_id", "workflow_run_id"):
+            pv = params.get(pk)
+            if isinstance(pv, str) and pv.strip() and not pv.strip().startswith("{{#"):
+                prov[pk] = pv.strip()[:64]
+    return ans
 
 
 def _collect_fabric_secrets(
@@ -503,6 +633,7 @@ def _get_or_build_fabric_kernel(
 ) -> FactFabricKernel:
     global _CACHED_KERNEL_ENTRY
     store = CatalogStore(storage) if storage is not None else None
+    store_scope = store._sid if store is not None else "seed_fallback"
     loaded_cap: dict[str, Any] | None = None
     city_rows: list[dict[str, Any]] = []
     bundle_id = "cat_000078_db9c3777"
@@ -518,10 +649,11 @@ def _get_or_build_fabric_kernel(
                 with _FABRIC_LOCK:
                     if (
                         _CACHED_KERNEL_ENTRY is not None
-                        and _CACHED_KERNEL_ENTRY[0] == bundle_id
-                        and _CACHED_KERNEL_ENTRY[1] == cap_sha
+                        and _CACHED_KERNEL_ENTRY[0] == store_scope
+                        and _CACHED_KERNEL_ENTRY[1] == bundle_id
+                        and _CACHED_KERNEL_ENTRY[2] == cap_sha
                     ):
-                        return _CACHED_KERNEL_ENTRY[2]
+                        return _CACHED_KERNEL_ENTRY[3]
                 loaded_cap = store.load_table("capability_catalog", bundle_id=bundle_id)
                 if "city_pricing_opening_catalog" in tbl_map:
                     city_doc = store.load_table("city_pricing_opening_catalog", bundle_id=bundle_id)
@@ -534,8 +666,17 @@ def _get_or_build_fabric_kernel(
         cap_sha = str(loaded_cap.get("sha256") or cap_sha)
     else:
         with _FABRIC_LOCK:
-            if _CACHED_KERNEL_ENTRY is not None and _CACHED_KERNEL_ENTRY[0] == "seed_fallback":
-                return _CACHED_KERNEL_ENTRY[2]
+            if (
+                _CACHED_KERNEL_ENTRY is not None
+                and _CACHED_KERNEL_ENTRY[0] == store_scope
+                and _CACHED_KERNEL_ENTRY[1] == "seed_fallback"
+            ):
+                return _CACHED_KERNEL_ENTRY[3]
+        if not _DEFAULT_SEED_FILE.is_file():
+            raise CatalogError(
+                "CATALOG_NOT_INITIALIZED",
+                "capability_catalog is not initialized in plugin storage and local seed file is absent.",
+            )
         seed_doc = json.loads(_DEFAULT_SEED_FILE.read_text(encoding="utf-8"))
         by_t = {t["table"]: t for t in (seed_doc.get("tables") or []) if isinstance(t, dict) and t.get("table")}
         cap_rows = list((by_t.get("capability_catalog") or {}).get("rows") or [])
@@ -551,9 +692,10 @@ def _get_or_build_fabric_kernel(
         content_sha256=cap_sha,
         city_opening_rows=city_rows,
         snapshot_pool=_SHARED_SNAPSHOT_POOL,
+        storage_scope=store_scope,
     )
     with _FABRIC_LOCK:
-        _CACHED_KERNEL_ENTRY = (bundle_id, cap_sha, kernel)
+        _CACHED_KERNEL_ENTRY = (store_scope, bundle_id, cap_sha, kernel)
     return kernel
 
 
@@ -568,20 +710,25 @@ async def _resolve_http_transport(
     cache_key = (kernel.bundle_id, sec_fp)
     existing = _CACHED_TRANSPORTS.get(cache_key)
     if existing is not None:
+        _CACHED_TRANSPORTS.move_to_end(cache_key)
         return existing
 
-    while len(_CACHED_TRANSPORTS) >= 4:
-        _, victim = _CACHED_TRANSPORTS.popitem()
-        if hasattr(victim, "aclose"):
-            try:
-                await victim.aclose()
-            except Exception:  # noqa: BLE001
-                pass
+    victims: list[Any] = []
+    while len(_CACHED_TRANSPORTS) >= _MAX_CACHED_TRANSPORTS:
+        _, victim = _CACHED_TRANSPORTS.popitem(last=False)
+        victims.append(victim)
 
     transport = FactFabricHttpTransport(
         kernel.caps, secrets=secrets, city_dict=kernel.city_dict
     )
     _CACHED_TRANSPORTS[cache_key] = transport
+
+    for victim in victims:
+        if hasattr(victim, "aclose"):
+            try:
+                await victim.aclose()
+            except Exception:  # noqa: BLE001
+                pass
     return transport
 
 
@@ -593,14 +740,57 @@ def invoke_fact_fabric(
     transport_override: Any = None,
 ) -> dict[str, Any]:
     """Execute a `locate-query-request/v2` graph request on the persistent async loop."""
+    t_start_ms = int(time.time() * 1000)
     pinned_bundle = str(params.get("bundle_id") or "").strip() or None
-    kernel = _get_or_build_fabric_kernel(storage, pinned_bundle_id=pinned_bundle)
+    try:
+        kernel = _get_or_build_fabric_kernel(storage, pinned_bundle_id=pinned_bundle)
+    except CatalogError as exc:
+        fallback_kernel = FactFabricKernel(
+            [],
+            bundle_id="cat_000000_unread00",
+            snapshot_pool=_SHARED_SNAPSHOT_POOL,
+            storage_scope="unread",
+        )
+        return _inject_provider_sys_ids(
+            fallback_kernel._rejected_envelope(
+                {}, "CATALOG_UNREAD", t_start_ms, catalog_note_code=exc.code
+            ),
+            params,
+        )
 
     raw_req = params.get("request_json")
-    try:
-        req_obj = _parse_json(raw_req, "request_json", allow_none=False, expect=dict)
-    except CatalogError as exc:
-        return kernel._rejected_envelope({}, exc.code, int(time.time() * 1000))
+    if raw_req is None or (isinstance(raw_req, str) and not raw_req.strip()):
+        return _inject_provider_sys_ids(
+            kernel._rejected_envelope({}, "REQUEST_NOT_JSON", t_start_ms),
+            params,
+        )
+    if isinstance(raw_req, str):
+        try:
+            parsed_req = json.loads(raw_req)
+        except ValueError:
+            return _inject_provider_sys_ids(
+                kernel._rejected_envelope({}, "REQUEST_NOT_JSON", t_start_ms),
+                params,
+            )
+    else:
+        parsed_req = raw_req
+
+    if not isinstance(parsed_req, dict):
+        return _inject_provider_sys_ids(
+            kernel._rejected_envelope({}, "REQUEST_SCHEMA", t_start_ms),
+            params,
+        )
+    req_obj: dict[str, Any] = parsed_req
+    if req_obj.get("schema") == "locate-query-request/v1":
+        return _inject_provider_sys_ids(
+            kernel._rejected_envelope(req_obj, "REQUEST_V1_RETIRED", t_start_ms),
+            params,
+        )
+    if req_obj.get("schema") != "locate-query-request/v2":
+        return _inject_provider_sys_ids(
+            kernel._rejected_envelope(req_obj, "REQUEST_SCHEMA", t_start_ms),
+            params,
+        )
 
     raw_snap = params.get("anchor_snapshot_json")
     if raw_snap is not None and not (isinstance(raw_snap, str) and not raw_snap.strip()):
@@ -609,12 +799,32 @@ def invoke_fact_fabric(
             if isinstance(snap_obj, dict) and "anchor_snapshot" not in req_obj:
                 req_obj = dict(req_obj, anchor_snapshot=snap_obj)
         except CatalogError:
-            return kernel._rejected_envelope(
-                req_obj, "ANCHOR_SNAPSHOT_INVALID", int(time.time() * 1000)
+            return _inject_provider_sys_ids(
+                kernel._rejected_envelope(
+                    req_obj, "ANCHOR_SNAPSHOT_INVALID", t_start_ms
+                ),
+                params,
             )
 
-    evict_hid = str(params.get("evict_handle_capability_id") or "").strip()
-    if evict_hid:
+    req_qp = (
+        req_obj.get("query_params")
+        if isinstance(req_obj.get("query_params"), dict)
+        else (req_obj.get("params") if isinstance(req_obj.get("params"), dict) else {})
+    )
+    evict_candidates: list[str] = []
+    for ev_src in (
+        params.get("evict_handle_capability_id"),
+        req_obj.get("evict_handle_capability_id"),
+        req_qp.get("evict_handle_capability_id"),
+    ):
+        if isinstance(ev_src, str) and ev_src.strip():
+            evict_candidates.append(ev_src.strip())
+        elif isinstance(ev_src, list):
+            for ev_item in ev_src:
+                if isinstance(ev_item, str) and ev_item.strip():
+                    evict_candidates.append(ev_item.strip())
+
+    if evict_candidates:
         subj_ref = str(
             ((req_obj.get("subject") or {}) if isinstance(req_obj.get("subject"), dict) else {}).get(
                 "fetch_key_ref"
@@ -622,23 +832,32 @@ def invoke_fact_fabric(
             or ""
         ).strip()
         if subj_ref:
-            kernel.evict_on_write_handle(subj_ref, evict_hid)
+            for evict_hid in dict.fromkeys(evict_candidates):
+                kernel.evict_on_write_handle(subj_ref, evict_hid)
 
     secrets = _collect_fabric_secrets(params, credentials)
+    raw_timeout = params.get("_timeout_s")
+    timeout_s = DEFAULT_FABRIC_TIMEOUT_S
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and raw_timeout > 0:
+        timeout_s = float(raw_timeout)
 
     async def _coro() -> dict[str, Any]:
         transport = transport_override
         if transport is None:
             transport = await _resolve_http_transport(kernel, secrets)
-        ans = await kernel.execute(req_obj, transport)
-        prov = ans.get("provider")
-        if isinstance(prov, dict):
-            for pk in ("app_id", "workflow_id", "workflow_run_id"):
-                pv = params.get(pk)
-                if isinstance(pv, str) and pv.strip() and not pv.strip().startswith("{{#"):
-                    prov[pk] = pv.strip()[:64]
-        return ans
+        return await kernel.execute(req_obj, transport)
 
-    with _FABRIC_EXEC_LOCK:
-        loop = _get_fabric_loop()
-        return loop.run_until_complete(asyncio.wait_for(_coro(), timeout=45.0))
+    try:
+        ans = _run_fabric_coro(_coro(), timeout_s=timeout_s)
+    except (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError):
+        t_end_ms = int(time.time() * 1000)
+        return _inject_provider_sys_ids(
+            kernel._timeout_envelope(
+                req_obj,
+                "RUN_BUDGET_EXCEEDED",
+                now_ms=t_end_ms,
+                elapsed_ms=max(1, t_end_ms - t_start_ms),
+            ),
+            params,
+        )
+    return _inject_provider_sys_ids(ans, params)

@@ -27,18 +27,245 @@ import re
 import time
 from typing import Any
 
+from catalog_engine.city_dict_371 import BUNDLED_371_CITY_DICT
+
 CN_TZ = timezone(timedelta(hours=8))
 LETTERS = "abcdefghij"
 PASSPORT_BIT = 1 << 48
 SCHEMA_V2 = "locate-query/v2"
+REQUEST_SCHEMA_V1 = "locate-query-request/v1"
 REQUEST_SCHEMA_V2 = "locate-query-request/v2"
 MAX_FACT_LIST_ITEMS = 20
+MAX_TRACK_FACT_ITEMS = 240
+ROWS_PER_SECTION_MAX = 500
+ORDER_PROVIDER_ROW_CAP = 60
 
 _DIGITS_RE = re.compile(r"^[1-9][0-9]{0,31}$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _LONG_DIGITS_RE = re.compile(r"[0-9]{15}")
-_PII_11_DIGITS_RE = re.compile(r"(?<![0-9A-Za-z_-])\d{11,}(?![0-9A-Za-z_-])")
+_WALL_TIME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$")
+_PII_CARD_OR_PHONE_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d{17}[\dXx]|\d{11,})(?![0-9A-Za-z])")
+_FREE_TEXT_PII_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d{17}[\dXx]|1[3-9]\d{9})(?![0-9A-Za-z])")
+_EXPLICIT_PII_KEY_RE = re.compile(
+    r"(?:^|[._])(?:[a-z0-9_]*_)?(?:phone|phone_no|phone_num|mobile|tel|telephone|contact|contact_phone|contact_tel|id_card|idcard|cert_no|bank_card|card_no|account_no)$",
+    re.IGNORECASE,
+)
+_BUSINESS_ID_KEY_RE = re.compile(
+    r"(?:^|[._])(?:id|ids|uid|pid|oid|xid|rid|batchid|batch_id|orderid|order_id|order_ids|couponid|coupon_id|coupon_ids|estimate_id|application_id|out_order_id|out_trade_id|out_trade_no|order_no|serial_no|trade_no|titan_id|trace_id|traceid|deduct_coupon_id|pay_order_id|bill_id|activity_id|activityid|act_id|worksheet_id|worksheet_ids|case_id|case_ids|driver_id|rule_id|dict_id|code|no|time|ts|epoch)$",
+    re.IGNORECASE,
+)
 _MISSING = object()
+
+# Legacy LOCATE / locate_query.js binding & source metadata (100% aligned with capability_bindings.json + runtime-plan.json)
+LEGACY_BINDING_SPECS: dict[str, dict[str, Any]] = {
+    "registry:foundation-coupon/getAllCoupons|PASSENGER": {
+        "source_capability_id": "coupon.list",
+        "via": None,
+        "plan_entity": "coupon",
+        "id_prefix": "c",
+        "history_gap": True,
+        "is_paged": True,
+        "status_field": "status",
+        "event_time": "bind_time",
+        "times": (
+            ("bind_time", "bind_time"),
+            ("enable_time", "enable_time"),
+            ("expire_time", "expire_time"),
+            ("spend_time", "spend_time"),
+        ),
+        "keys": (("order", "orderid"),),
+        "label_templates": ("{name}", "优惠券 · 类型{coupon_type} · {expire_time} 到期", "优惠券"),
+    },
+    "registry:uemc-vision/getOrderList|PASSENGER": {
+        "source_capability_id": "order.list",
+        "via": "FETCH.trip",
+        "plan_entity": "order",
+        "id_prefix": "o",
+        "history_gap": False,
+        "is_paged": False,
+        "provider_cap": ORDER_PROVIDER_ROW_CAP,
+        "status_none": True,
+        "status_text_field": "status",
+        "event_time": "created",
+        "times": (
+            ("created", "moments.created"),
+            ("finished", "moments.finished"),
+            ("cancelled", "moments.cancelled"),
+        ),
+        "keys": (),
+        "label_templates": ("{product}", "{product_name}", "{business_type_name}", "订单"),
+    },
+    "registry:gulfstream-pay/getBillResult|ORDER": {
+        "source_capability_id": "bill.detail",
+        "via": None,
+        "plan_entity": "bill",
+        "id_prefix": "o",
+        "exists_field": "passenger_bill",
+        "self_order_key": True,
+        "label_templates": ("账单",),
+    },
+    "registry:kefu-keel/pageQueryByCondition|PASSENGER": {
+        "source_capability_id": "worksheet.list",
+        "via": None,
+        "plan_entity": "worksheet",
+        "id_prefix": "w",
+        "is_paged": True,
+        "status_field": "process_state",
+        "event_time": "created",
+        "times": (("created", "create_time"), ("updated", "update_time")),
+        "keys": (("order", "order_id"),),
+        "label_templates": ("工单 · {create_time}", "工单 · {update_time}", "工单"),
+    },
+    "registry:kefu-keel/pageQueryByCondition|ORDER": {
+        "source_capability_id": "worksheet.list",
+        "via": None,
+        "plan_entity": "worksheet",
+        "id_prefix": "w",
+        "is_paged": True,
+        "status_field": "process_state",
+        "event_time": "created",
+        "times": (("created", "create_time"), ("updated", "update_time")),
+        "keys": (("order", "order_id"),),
+        "self_order_key_fallback": True,
+        "label_templates": ("工单 · {create_time}", "工单 · {update_time}", "工单"),
+    },
+    "registry:query-engine/bubble8905|PASSENGER": {
+        "source_capability_id": "estimate.list",
+        "via": None,
+        "plan_entity": "estimate",
+        "id_prefix": "e",
+        "is_paged": False,
+        "no_source_total": True,
+        "event_time": "bubble",
+        "times": (("bubble", "bubble_time_s"),),
+        "label_templates": ("冒泡 · {bubble_time_s}", "冒泡"),
+    },
+    "registry:foundation-coupon/getAllCards|PASSENGER": {
+        "source_capability_id": "card.list",
+        "via": None,
+        "plan_entity": "card",
+        "id_prefix": "k",
+        "is_paged": True,
+        "status_field": "status",
+        "event_time": "bind_time",
+        "times": (
+            ("bind_time", "bind_time"),
+            ("enable_time", "enable_time"),
+            ("expire_time", "expire_time"),
+        ),
+        "label_templates": ("{card_name}", "{name}", "卡"),
+    },
+    "registry:phoenix-asset/queryAllBonusRecord|PASSENGER": {
+        "source_capability_id": "fund.list",
+        "via": None,
+        "plan_entity": "fund",
+        "id_prefix": "f",
+        "event_time": "created",
+        "times": (("created", "create_time"),),
+        "label_templates": ("{transaction_name}", "返车费"),
+    },
+    "registry:phoenix-asset/getBonusBalance|PASSENGER": {
+        "source_capability_id": "fund.balance",
+        "via": None,
+        "plan_entity": "fund_balance",
+        "id_prefix": "p",
+        "subject_key": True,
+        "label_templates": ("返车费余额",),
+    },
+    "registry:marketing-tether/get_user_act|PASSENGER": {
+        "source_capability_id": "activity.list",
+        "via": None,
+        "plan_entity": "activity",
+        "id_prefix": "a",
+        "is_paged": True,
+        "status_field": "status",
+        "event_time": "last_action_time",
+        "times": (
+            ("start_time", "start_time"),
+            ("end_time", "end_time"),
+            ("last_view_time", "last_view_time"),
+            ("last_action_time", "last_action_time"),
+            ("final_time", "final_time"),
+        ),
+        "label_templates": ("{xid_activity_name}", "{activity_name}", "{name}", "营销活动"),
+    },
+    "registry:memberx/userCenter|PASSENGER": {
+        "source_capability_id": "account.level",
+        "via": None,
+        "plan_entity": "account_level",
+        "id_prefix": "p",
+        "subject_key": True,
+        "label_templates": ("{level_name_new}", "{level_name}", "会员等级"),
+    },
+    "registry:memberx/mlMemberUserInfo|PASSENGER": {
+        "source_capability_id": "account.growth",
+        "via": None,
+        "plan_entity": "account_growth",
+        "id_prefix": "g",
+        "row_id_digits": True,
+        "label_templates": ("成长值 · {date}", "成长值"),
+    },
+    "registry:noah/newRepeatTimes|PASSENGER": {
+        "source_capability_id": "contacts.times",
+        "via": None,
+        "plan_entity": "contacts_times",
+        "id_prefix": "p",
+        "subject_key": True,
+        "label_templates": ("近 20 天在线进线",),
+    },
+    "registry:janus-solution/queryDriverPositionByDate|ORDER": {
+        "source_capability_id": "driver.track_points",
+        "via": "FETCH.trip",
+        "plan_entity": "track",
+        "id_prefix": "o",
+        "self_order_key": True,
+        "label_templates": ("行程点位与司机轨迹",),
+    },
+}
+
+LEGACY_CID_FALLBACK: dict[str, str] = {
+    "passenger.coupons.list": "registry:foundation-coupon/getAllCoupons|PASSENGER",
+    "passenger.orders.list": "registry:uemc-vision/getOrderList|PASSENGER",
+    "passenger.order.bill": "registry:gulfstream-pay/getBillResult|ORDER",
+    "passenger.worksheets.list": "registry:kefu-keel/pageQueryByCondition|PASSENGER",
+    "passenger.order.worksheets": "registry:kefu-keel/pageQueryByCondition|ORDER",
+    "passenger.estimates.list": "registry:query-engine/bubble8905|PASSENGER",
+    "passenger.cards.list": "registry:foundation-coupon/getAllCards|PASSENGER",
+    "passenger.activities.list": "registry:marketing-tether/get_user_act|PASSENGER",
+    "passenger.account.level": "registry:memberx/userCenter|PASSENGER",
+    "passenger.account.growth": "registry:memberx/mlMemberUserInfo|PASSENGER",
+    "driver.track_points": "registry:janus-solution/queryDriverPositionByDate|ORDER",
+}
+
+RELATION_SPECS: dict[tuple[str, str], tuple[str, str, str, str, str, str, str | None]] = {
+    ("coupon", "order"): (
+        "R02",
+        "coupon",
+        "order",
+        "USED_ON",
+        "orderid",
+        "MEASURED",
+        "$.info[?(@.couponid==目标券)].orderid",
+    ),
+    ("bill", "order"): (
+        "R04",
+        "order",
+        "bill",
+        "PRODUCES",
+        "order_id",
+        "MEASURED",
+        None,
+    ),
+    ("worksheet", "order"): (
+        "R09",
+        "worksheet",
+        "order",
+        "ABOUT",
+        "order_id",
+        "MEASURED",
+        None,
+    ),
+}
 
 # All 15 subject/domain entity prefixes (covering all 12 catalog `subject_entity` classes + city/product/card)
 ENTITY_PREFIXES: dict[str, str] = {
@@ -388,10 +615,10 @@ def apply_pure_operator_chain(
             cur = _to_epoch_ms(cur)
         elif op_name == "pii_mask_tail":
             if isinstance(cur, str):
-                if len(cur) >= 11 and cur.isdigit():
+                if len(cur) >= 11 and (cur.isdigit() or re.fullmatch(r"\d{17}[\dXx]", cur)):
                     cur = f"尾号{cur[-4:]}"
                 else:
-                    cur = _PII_11_DIGITS_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", cur)
+                    cur = _PII_CARD_OR_PHONE_TOKEN_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", cur)
         elif op_name == "exists_non_empty":
             if isinstance(cur, (list, dict, str)):
                 cur = len(cur) > 0
@@ -628,13 +855,24 @@ class EphemeralFactSnapshotPool:
             if self._inflight.get(key) is task:
                 self._inflight.pop(key, None)
 
-    def evict_capabilities(self, subject_ref: str, capability_ids: set[str]) -> int:
+    def evict_capabilities(
+        self,
+        subject_ref: str,
+        capability_ids: set[str],
+        *,
+        storage_scope: str | None = None,
+    ) -> int:
         """Evict all cached snapshots for `(subject_ref, capability_id in capability_ids)`."""
-        to_remove = [
-            k
-            for k in self._entries
-            if len(k) >= 4 and k[1] == subject_ref and k[3] in capability_ids
-        ]
+        to_remove: list[tuple[str, ...]] = []
+        for k in self._entries:
+            if len(k) >= 6:
+                # v1.2.1 7-tuple: (storage_scope, bundle_id, subject_ref, cid, cutoff_at, anchor_ref, ctx_fp)
+                if storage_scope is not None and k[0] != storage_scope:
+                    continue
+                if k[2] == subject_ref and k[3] in capability_ids:
+                    to_remove.append(k)
+            elif len(k) >= 4 and k[1] == subject_ref and k[3] in capability_ids:
+                to_remove.append(k)
         for k in to_remove:
             _, sz, _ = self._entries.pop(k)
             self._used_bytes = max(0, self._used_bytes - sz)
@@ -647,24 +885,177 @@ class EphemeralFactSnapshotPool:
 # ---------------------------------------------------------------------------
 
 
-def _sanitize_raw_fact_value(v: Any, *, allow_complex: bool) -> Any:
+def _is_explicit_pii_key(field_key: str) -> bool:
+    if not field_key:
+        return False
+    low = field_key.lower()
+    if low.endswith(("_count", "_times", "_turns", "_time", "_ts")):
+        return False
+    return bool(_EXPLICIT_PII_KEY_RE.search(field_key))
+
+
+def _is_business_id_key(field_key: str) -> bool:
+    if not field_key or _is_explicit_pii_key(field_key):
+        return False
+    return bool(_BUSINESS_ID_KEY_RE.search(field_key))
+
+
+def _mask_string_for_key(s: str, field_key: str) -> str:
+    if not s:
+        return s
+    if _is_explicit_pii_key(field_key):
+        if len(s) >= 11 and (s.isdigit() or re.fullmatch(r"\d{17}[\dXx]", s)):
+            return f"尾号{s[-4:]}"
+        return _PII_CARD_OR_PHONE_TOKEN_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", s)
+    if _is_business_id_key(field_key):
+        return s
+    return _FREE_TEXT_PII_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", s)
+
+
+def _sanitize_nested_complex(obj: Any, *, field_key: str = "", depth: int = 0) -> Any:
+    if depth > 12:
+        return None
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        s = obj[:200] if len(obj) > 200 else obj
+        return _mask_string_for_key(s, field_key)
+    if isinstance(obj, list):
+        lim = MAX_TRACK_FACT_ITEMS if field_key == "track.points" else 50
+        return [_sanitize_nested_complex(x, field_key=field_key, depth=depth + 1) for x in obj[:lim]]
+    if isinstance(obj, Mapping):
+        return {
+            str(dk): _sanitize_nested_complex(dv, field_key=str(dk), depth=depth + 1)
+            for dk, dv in obj.items()
+        }
+    return str(obj)[:200]
+
+
+def _sanitize_raw_fact_value(
+    v: Any,
+    *,
+    allow_complex: bool = False,
+    field_key: str = "",
+) -> Any:
     if v is None or isinstance(v, bool):
         return v
     if isinstance(v, (int, float)):
         return v
     if isinstance(v, str):
         s = v[:200] if len(v) > 200 else v
-        return _PII_11_DIGITS_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", s)
+        return _mask_string_for_key(s, field_key)
     if isinstance(v, list) and all(x is None or isinstance(x, (bool, int, float, str)) for x in v):
         sliced = v[:MAX_FACT_LIST_ITEMS]
-        return [_sanitize_raw_fact_value(x, allow_complex=False) for x in sliced]
+        return [_sanitize_raw_fact_value(x, allow_complex=False, field_key=field_key) for x in sliced]
     if allow_complex and isinstance(v, (list, dict)):
-        sub = v[:50] if isinstance(v, list) else v
-        s = json.dumps(sub, ensure_ascii=False, separators=(",", ":"))
-        if len(s) <= 12000:
-            s_clean = _PII_11_DIGITS_RE.sub(lambda m: f"尾号{m.group(0)[-4:]}", s)
-            return json.loads(s_clean)
+        cleaned = _sanitize_nested_complex(v, field_key=field_key)
+        s = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+        if len(s) <= 24000:
+            return cleaned
     return _MISSING
+
+
+def _wall_time_ms(val: Any) -> tuple[str, int] | None:
+    """Parse Beijing wall time `YYYY-MM-DD HH:MM(:SS)` (or ISO timestamp >= year 2000) into `(clean_str, epoch_ms)`."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or s[:4] in ("0000", "1970", "1971"):
+        return None
+    m = _WALL_TIME_RE.match(s)
+    if m:
+        yr = int(m.group(1))
+        if yr < 2000:
+            return None
+        sec = m.group(6) or "00"
+        try:
+            dt = datetime.fromisoformat(
+                f"{m.group(1)}-{m.group(2)}-{m.group(3)}T{m.group(4)}:{m.group(5)}:{sec}+08:00"
+            )
+            wall_s = f"{m.group(1)}-{m.group(2)}-{m.group(3)} {m.group(4)}:{m.group(5)}:{sec}" if m.group(6) else s
+            return wall_s, int(dt.timestamp() * 1000)
+        except ValueError:
+            return None
+    ms = _to_epoch_ms(s)
+    if ms is not None:
+        dt_cn = datetime.fromtimestamp(ms / 1000.0, CN_TZ)
+        if dt_cn.year >= 2000:
+            return dt_cn.strftime("%Y-%m-%d %H:%M:%S"), ms
+    return None
+
+
+_PLUTUS_BIZ_TO_PID: dict[str, str] = {"260": "3", "258": "1", "257": "11", "259": "9"}
+
+
+def _resolve_plutus_product_str(pid_raw: Any, biz_raw: Any) -> str | None:
+    for cand, is_pid in ((pid_raw, True), (biz_raw, False)):
+        if cand is None or isinstance(cand, bool):
+            continue
+        s = str(cand).strip()
+        if not s or s == "0":
+            continue
+        if is_pid and s.isdigit() and int(s) > 0:
+            return _PLUTUS_BIZ_TO_PID.get(s, s)
+        if s in _PLUTUS_BIZ_TO_PID:
+            return _PLUTUS_BIZ_TO_PID[s]
+    return None
+
+
+def _short_scalar_text(val: Any, max_len: int = 60) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return str(val)[:max_len]
+    if isinstance(val, float):
+        if val.is_integer():
+            return str(int(val))[:max_len]
+        return str(val)[:max_len]
+    if isinstance(val, str):
+        s = val.strip()
+        return s[:max_len] if s else None
+    return None
+
+
+def _render_label_templates(
+    templates: tuple[str, ...] | list[str],
+    item: Mapping[str, Any],
+    facts: Mapping[str, Any],
+) -> str | None:
+    fact_suffix_map: dict[str, Any] = {}
+    for fk, fv in facts.items():
+        if "." in fk:
+            fact_suffix_map.setdefault(fk.split(".", 1)[1], fv)
+    for tpl in templates:
+        ok = True
+
+        def _repl(m: re.Match[str]) -> str:
+            nonlocal ok
+            fname = m.group(1)
+            cand = extract_dot_path(item, fname)
+            if cand in (None, "") and isinstance(item.get("raw"), Mapping):
+                cand = item["raw"].get(fname)
+            if cand in (None, ""):
+                cand = fact_suffix_map.get(fname)
+            txt = _short_scalar_text(cand, 60)
+            if txt is None:
+                ok = False
+                return ""
+            return txt
+
+        rendered = re.sub(r"\{([A-Za-z0-9_]+)\}", _repl, tpl)
+        if ok and rendered.strip():
+            return rendered.strip()
+    return None
+
+
+def _compute_network_digest(node_ids: list[str], relations: list[dict[str, Any]]) -> str:
+    edges = sorted(f"{x['from']}|{x['type']}|{x['to']}" for x in relations)
+    payload = json.dumps(
+        {"nodes": sorted(node_ids), "relations": edges},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"sha256:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}"
 
 
 def _builtin_extract_foreign_keys(
@@ -786,8 +1177,10 @@ class FactFabricKernel:
         content_sha256: str = "",
         city_opening_rows: list[dict[str, Any]] | None = None,
         snapshot_pool: EphemeralFactSnapshotPool | None = None,
+        storage_scope: str = "default",
     ) -> None:
         self.bundle_id = bundle_id
+        self.storage_scope = str(storage_scope or "default")
         self.content_sha256 = content_sha256 or hashlib.sha256(
             json.dumps(catalog_rows, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
@@ -799,11 +1192,16 @@ class FactFabricKernel:
             for r in catalog_rows
             if isinstance(r, dict) and r.get("capability_id")
         }
-        self.city_dict: dict[int, dict[str, Any]] = {
-            int(r["area"]): r
-            for r in (city_opening_rows or [])
-            if isinstance(r, dict) and isinstance(r.get("area"), int)
+        merged_city_dict: dict[int, dict[str, Any]] = {
+            k: dict(v) for k, v in BUNDLED_371_CITY_DICT.items()
         }
+        for r in city_opening_rows or []:
+            if isinstance(r, dict) and isinstance(r.get("area"), int):
+                area_i = int(r["area"])
+                entry = dict(merged_city_dict.get(area_i) or {})
+                entry.update(r)
+                merged_city_dict[area_i] = entry
+        self.city_dict: dict[int, dict[str, Any]] = merged_city_dict
         # Pre-index INVALIDATES reverse map: handle_capability_id -> set(query_capability_id)
         self.handle_invalidations: dict[str, set[str]] = {}
         for cid, row in self.caps.items():
@@ -814,12 +1212,26 @@ class FactFabricKernel:
                 self.handle_invalidations.setdefault(clean_h, set()).add(cid)
                 self.handle_invalidations.setdefault(raw_h, set()).add(cid)
 
-    def evict_on_write_handle(self, subject_ref: str, handle_capability_id: str) -> int:
+    def evict_on_write_handle(
+        self,
+        subject_ref: str,
+        handle_capability_id: str,
+        *,
+        storage_scope: str | None = None,
+    ) -> int:
         """Evict cached passenger query snapshots invalidated by an executed write handle (`AF-05`)."""
         targets = self.handle_invalidations.get(handle_capability_id) or set()
         if not targets:
             return 0
-        return self.pool.evict_capabilities(subject_ref, targets)
+        raw_pid = decode_ref(subject_ref, "p")
+        norm_ref = subject_ref
+        if raw_pid and raw_pid.isdigit():
+            pid_int = int(raw_pid)
+            if PASSPORT_BIT < pid_int < (PASSPORT_BIT * 2):
+                raw_pid = str(pid_int - PASSPORT_BIT)
+            norm_ref = encode_ref(raw_pid, "p") or subject_ref
+        eff_scope = storage_scope if storage_scope is not None else self.storage_scope
+        return self.pool.evict_capabilities(norm_ref, targets, storage_scope=eff_scope)
 
     def _is_connected_for(self, row: dict[str, Any], reader: str) -> bool:
         sv = row.get("service") or {}
@@ -857,22 +1269,134 @@ class FactFabricKernel:
         vfs = fl.get("valid_for_s")
         return int(vfs) if isinstance(vfs, int) and vfs >= 0 else 120
 
+    def _binding_spec_for_row(self, row_def: Mapping[str, Any]) -> dict[str, Any] | None:
+        reg_key = f"{row_def.get('call_ref')}|{row_def.get('subject_entity')}"
+        if reg_key in LEGACY_BINDING_SPECS:
+            return LEGACY_BINDING_SPECS[reg_key]
+        cid = str(row_def.get("capability_id") or "")
+        fb_key = LEGACY_CID_FALLBACK.get(cid)
+        return LEGACY_BINDING_SPECS.get(fb_key) if fb_key else None
+
+    def _source_meta_for_row(self, row_def: Mapping[str, Any]) -> tuple[str, str | None, str]:
+        """Return `(source_capability_id, source_via, plan_entity)` aligned with `locate_query.js`."""
+        cid = str(row_def.get("capability_id") or "")
+        bspec = self._binding_spec_for_row(row_def)
+        if bspec is not None:
+            return (
+                str(bspec["source_capability_id"]),
+                bspec.get("via"),
+                str(bspec.get("plan_entity") or str(row_def.get("entity") or "object").lower()),
+            )
+        call = ((row_def.get("service") or {}).get("call") or {}) if isinstance(row_def.get("service"), Mapping) else {}
+        if call.get("auth") == "DERIVED_ORDER_ANCHOR":
+            return cid, "FETCH.trip", str(row_def.get("entity") or "order").lower()
+        return cid, None, str(row_def.get("entity") or row_def.get("subject_entity") or "object").lower()
+
+    @staticmethod
+    def _order_ctx_fingerprint_fields(order_row: Mapping[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(order_row, Mapping):
+            return {}
+        essential_keys = (
+            "area",
+            "district",
+            "county",
+            "product_id",
+            "business_id",
+            "driver_id",
+            "type",
+            "channel",
+            "airport_type",
+            "railway_type",
+            "carpool_type",
+            "new_time",
+            "assigned_time",
+            "arrive_time",
+            "begin_charge_time",
+            "finish_time",
+            "cancelled_time",
+        )
+        out: dict[str, Any] = {}
+        raw = order_row.get("raw") if isinstance(order_row.get("raw"), Mapping) else order_row
+        tctx = order_row.get("_track_ctx") if isinstance(order_row.get("_track_ctx"), Mapping) else {}
+        for k in essential_keys:
+            val = raw.get(k) if k in raw else (order_row.get(k) if k in order_row else tctx.get(k))
+            if val not in (None, ""):
+                out[k] = val
+        if isinstance(tctx.get("moments"), Mapping) and tctx["moments"]:
+            out["moments"] = dict(tctx["moments"])
+        return out
+
     def _snapshot_key(
-        self, cid: str, subject_ref: str, cutoff_at: str, anchor_ref: str
+        self,
+        cid: str,
+        subject_ref: str,
+        cutoff_at: str,
+        anchor_ref: str,
+        *,
+        storage_scope: str | None = None,
+        targets: Mapping[str, Any] | None = None,
+        query_params: Mapping[str, Any] | None = None,
+        extra_params: Mapping[str, Any] | None = None,
     ) -> tuple[str, ...]:
-        if self._scope_of(cid) == "GLOBAL_DICT":
-            return (self.bundle_id, "GLOBAL_DICT", cid, anchor_ref)
-        return (self.bundle_id, subject_ref, cutoff_at, cid, anchor_ref)
+        eff_scope = str(storage_scope or self.storage_scope or "default")
+        is_global = self._scope_of(cid) == "GLOBAL_DICT"
+        eff_targets: dict[str, str] = {}
+        if isinstance(targets, Mapping):
+            for tk, tv in targets.items():
+                if tv not in (None, ""):
+                    if is_global and tk not in ("city", "product", "activity"):
+                        continue
+                    eff_targets[str(tk)] = str(tv)
+        if isinstance(extra_params, Mapping):
+            dtr = extra_params.get("derived_targets_raw")
+            if isinstance(dtr, Mapping):
+                for dtk, dtv in dtr.items():
+                    if dtv not in (None, "") and str(dtk) not in eff_targets:
+                        if is_global and dtk not in ("city", "product", "activity"):
+                            continue
+                        eff_targets[str(dtk)] = str(dtv)
+            if extra_params.get("xid") not in (None, ""):
+                eff_targets.setdefault("xid", str(extra_params["xid"]))
+
+        eff_qp: dict[str, Any] = {}
+        if isinstance(query_params, Mapping):
+            for qk, qv in query_params.items():
+                if qk != "requested_infos" and qv is not None:
+                    eff_qp[str(qk)] = qv
+
+        order_row = None
+        if isinstance(extra_params, Mapping):
+            order_row = (
+                extra_params.get("order_row")
+                if isinstance(extra_params.get("order_row"), Mapping)
+                else (extra_params.get("order_ctx") if isinstance(extra_params.get("order_ctx"), Mapping) else None)
+            )
+        ord_fp = self._order_ctx_fingerprint_fields(order_row)
+        fp_blob = json.dumps(
+            {"targets": eff_targets, "params": eff_qp, "order_ctx": ord_fp},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        ctx_fp = hashlib.sha256(fp_blob.encode("utf-8")).hexdigest()
+        if is_global:
+            return (eff_scope, self.bundle_id, "GLOBAL_DICT", cid, "", anchor_ref, ctx_fp)
+        return (eff_scope, self.bundle_id, subject_ref, cid, cutoff_at, anchor_ref, ctx_fp)
 
     def _prefix_for_row(self, row_def: dict[str, Any]) -> str:
+        bspec = self._binding_spec_for_row(row_def)
+        if bspec is not None and bspec.get("id_prefix"):
+            return str(bspec["id_prefix"])
         cid = str(row_def.get("capability_id") or "")
         subj = str(row_def.get("subject_entity") or "").upper()
-        if cid == "passenger.orders.list" or subj in ("ORDER", "PAYMENT"):
+        if cid in ("passenger.orders.list", "driver.track_points") or subj in ("ORDER", "PAYMENT"):
             return "o"
         if cid == "passenger.coupons.list" or subj == "COUPON" or cid.startswith("coupon."):
             return "c"
         if subj == "COUPON_BATCH" or cid.startswith("coupon_batch."):
             return "b"
+        if cid == "passenger.account.growth":
+            return "g"
         if subj == "ACTIVITY" or "activity" in cid or "activities" in cid:
             return "a"
         if subj == "ESTIMATE" or "estimate" in cid:
@@ -888,6 +1412,42 @@ class FactFabricKernel:
         if "card" in cid:
             return "k"
         return ENTITY_PREFIXES.get(subj, "x")
+
+    @staticmethod
+    def _project_section_requested_infos(
+        cid: str,
+        sec: dict[str, Any],
+        requested_infos: set[str] | None,
+    ) -> dict[str, Any]:
+        """Filter `facts` (and `facts_cut`) on a freshly copied section AFTER SnapshotPool fetch (`[P0-A1]`)."""
+        if requested_infos is None or cid == "passenger.orders.list":
+            return sec
+        if sec.get("state") != "READ" or not isinstance(sec.get("rows"), list):
+            return sec
+        keep_extra = {"estimate.estimate_id"} if cid == "passenger.estimates.list" else set()
+        allowed_keys = requested_infos | keep_extra
+        proj_rows: list[dict[str, Any]] = []
+        for r0 in sec["rows"]:
+            if not isinstance(r0, dict):
+                proj_rows.append(r0)
+                continue
+            rcopy = deepcopy(r0)
+            if isinstance(rcopy.get("facts"), dict):
+                new_facts = {fk: fv for fk, fv in rcopy["facts"].items() if fk in allowed_keys}
+                if new_facts:
+                    rcopy["facts"] = new_facts
+                else:
+                    rcopy.pop("facts", None)
+            if isinstance(rcopy.get("facts_cut"), list):
+                new_cut = [ck for ck in rcopy["facts_cut"] if ck in allowed_keys]
+                if new_cut:
+                    rcopy["facts_cut"] = new_cut
+                else:
+                    rcopy.pop("facts_cut", None)
+            proj_rows.append(rcopy)
+        out_sec = deepcopy(sec)
+        out_sec["rows"] = proj_rows
+        return out_sec
 
     def _extract_section_rows(
         self,
@@ -922,50 +1482,119 @@ class FactFabricKernel:
                     if op_n not in CLOSED_PURE_OPERATORS:
                         raise ValueError(f"Unsupported non-closed operator on {cid}.{_iid_chk}: {op_n!r}")
 
+        bspec = self._binding_spec_for_row(row_def)
+        _, _, plan_entity = self._source_meta_for_row(row_def)
+        is_paged = bool(
+            (bspec.get("is_paged") if bspec is not None else False)
+            or (bool(sv.get("paging")) and cid not in ("passenger.orders.list", "passenger.estimates.list"))
+        )
+        all_pages_ok = True
+        for b_cand in (orig_parsed_body, parsed_body):
+            if isinstance(b_cand, Mapping) and "_all_pages_ok" in b_cand and b_cand["_all_pages_ok"] is False:
+                all_pages_ok = False
+
         shape = call.get("shape") or ("rows" if row_def.get("kind") == "LIST" else "object")
         if shape == "object":
             root_path = ".".join(call.get("root") or [])
             src_obj = extract_dot_path(parsed_body, root_path) if root_path else parsed_body
+            if isinstance(src_obj, list) and cid == "driver.track_points":
+                src_obj = {"data": src_obj}
             if not isinstance(src_obj, dict) and isinstance(parsed_body, dict) and not root_path:
                 src_obj = parsed_body
             raw_items = [src_obj] if isinstance(src_obj, dict) else []
-            source_total = len(raw_items)
+            source_total: int | None = None if cid == "driver.track_points" else len(raw_items)
         else:
             rpath = ".".join(call.get("rows_path") or [])
             arr = extract_dot_path(parsed_body, rpath) if rpath else parsed_body
             raw_items = [x for x in arr if isinstance(x, dict)] if isinstance(arr, list) else []
-            tot_raw = (
-                parsed_body.get("total_count")
-                if isinstance(parsed_body, dict) and "total_count" in parsed_body
-                else (extract_dot_path(parsed_body, "data.total") if isinstance(parsed_body, dict) else None)
-            )
-            source_total = int(tot_raw) if isinstance(tot_raw, int) else len(raw_items)
+            if bspec is not None and (bspec.get("no_source_total") or cid == "passenger.orders.list"):
+                source_total = None
+            else:
+                tot_raw = (
+                    parsed_body.get("total_count")
+                    if isinstance(parsed_body, dict) and "total_count" in parsed_body
+                    else (
+                        extract_dot_path(parsed_body, "data.total")
+                        if isinstance(parsed_body, dict)
+                        else None
+                    )
+                )
+                if tot_raw is not None and not isinstance(tot_raw, bool):
+                    try:
+                        source_total = int(tot_raw)
+                        if cid != "passenger.orders.list":
+                            is_paged = True
+                    except (ValueError, TypeError):
+                        source_total = len(raw_items)
+                else:
+                    source_total = len(raw_items)
 
         out_rows: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
         id_field = str(call.get("row_id_field") or "id")
         keep_all_for_order_list = cid == "passenger.orders.list"
+        use_row_id_digits = bool(bspec and bspec.get("row_id_digits"))
+        use_subject_key = bool(bspec and bspec.get("subject_key"))
+        subject_ref_self = encode_ref(subject_digits, "p")
+
+        orig_root_obj: Mapping[str, Any] | None = None
+        if shape == "object" and isinstance(orig_parsed_body, Mapping):
+            root_p0 = ".".join(call.get("root") or [])
+            cand_orig = extract_dot_path(orig_parsed_body, root_p0) if root_p0 else orig_parsed_body
+            if isinstance(cand_orig, Mapping):
+                orig_root_obj = cand_orig
 
         for idx, item in enumerate(raw_items):
-            raw_id = (
-                item.get("ref")
-                or item.get(id_field)
-                or item.get("order_id")
-                or item.get("couponid")
-                or item.get("worksheet_id")
-                or item.get("estimate_id")
-                or item.get("application_id")
-                or item.get("case_id")
-                or item.get("driver_id")
-                or anchor_ref
-                or str(idx + 1)
+            if cid == "driver.track_points" and anchor_ref and anchor_ref.startswith("o-"):
+                iref = anchor_ref
+            elif use_subject_key and subject_ref_self:
+                iref = subject_ref_self
+            else:
+                raw_id = (
+                    item.get("ref")
+                    or item.get(id_field)
+                    or item.get("order_id")
+                    or item.get("couponid")
+                    or item.get("worksheet_id")
+                    or item.get("estimate_id")
+                    or item.get("application_id")
+                    or item.get("_raw_application_id")
+                    or item.get("applicationId")
+                    or item.get("case_id")
+                    or item.get("driver_id")
+                    or anchor_ref
+                    or str(idx + 1)
+                )
+                if isinstance(raw_id, str) and re.fullmatch(r"[a-z]-([a-j]{1,32}|x[A-Za-z0-9_]{1,64})", raw_id):
+                    iref = raw_id
+                else:
+                    enc_cand: str | None = None
+                    if use_row_id_digits and raw_id is not None:
+                        digits_only = re.sub(r"[^0-9]", "", str(raw_id))
+                        if digits_only:
+                            enc_cand = encode_ref(digits_only, pfx)
+                    if enc_cand is None and raw_id is not None:
+                        enc_cand = encode_ref(raw_id, pfx)
+                    if enc_cand is None and raw_id is not None:
+                        # Strip hyphens / punctuation (e.g. "2026-10", UUIDs) before encode_ref so distinct rows never collide
+                        digits_clean = re.sub(r"[^0-9]", "", str(raw_id))
+                        alnum_clean = re.sub(r"[^a-z0-9]", "", str(raw_id).lower())
+                        if alnum_clean and alnum_clean.isdigit():
+                            enc_cand = encode_ref(alnum_clean, pfx)
+                        elif alnum_clean:
+                            enc_cand = encode_ref(alnum_clean[:63], pfx)
+                            if enc_cand is None and digits_clean:
+                                enc_cand = encode_ref(digits_clean[:31], pfx)
+                            if enc_cand is None:
+                                short_h = hashlib.sha1(str(raw_id).encode("utf-8")).hexdigest()[:16]
+                                enc_cand = f"{pfx}-x{short_h}"
+                    iref = enc_cand or anchor_ref or f"{pfx}-x{idx + 1}"
+
+            owner_check = (
+                "OWNED_BY_SUBJECT"
+                if (row_def.get("subject_entity") == "PASSENGER" or cid == "driver.track_points")
+                else "UNKNOWN"
             )
-            iref = (
-                raw_id
-                if isinstance(raw_id, str) and len(raw_id) > 2 and raw_id[1] == "-"
-                else (encode_ref(raw_id, pfx) or anchor_ref or f"{pfx}-x{idx + 1}")
-            )
-            owner_check = "OWNED_BY_SUBJECT" if row_def.get("subject_entity") == "PASSENGER" else "UNKNOWN"
             row_pid = item.get("passenger_id") if isinstance(item, dict) else None
             if row_pid is None and isinstance(item.get("raw"), dict):
                 row_pid = item["raw"].get("passenger_id")
@@ -975,7 +1604,7 @@ class FactFabricKernel:
                     conflicts.append(
                         {
                             "kind": "OWNER_MISMATCH",
-                            "node_id": f"{ent.lower()}:{iref}",
+                            "node_id": f"{plan_entity}:{iref}",
                             "note": "按本人读的列表里出现不属本人的行；内容不出",
                         }
                     )
@@ -1039,10 +1668,14 @@ class FactFabricKernel:
 
                 if v is _MISSING:
                     continue
-                if isinstance(v, list) and all(x is None or isinstance(x, (bool, int, float, str)) for x in v):
+                if (
+                    iid != "track.points"
+                    and isinstance(v, list)
+                    and all(x is None or isinstance(x, (bool, int, float, str)) for x in v)
+                ):
                     if len(v) > MAX_FACT_LIST_ITEMS:
                         cut_fields.append(iid)
-                v_clean = _sanitize_raw_fact_value(v, allow_complex=True)
+                v_clean = _sanitize_raw_fact_value(v, allow_complex=True, field_key=iid)
                 if v_clean is _MISSING:
                     continue
                 if iid == "coupon.order_id":
@@ -1052,14 +1685,132 @@ class FactFabricKernel:
                     v_clean = str(v_clean)
                 facts[iid] = v_clean
 
+            # Compute meaningful instance-level row.label matching locate_query.js
+            row_label: str | None = None
+            if bspec is not None and bspec.get("label_templates"):
+                row_label = _render_label_templates(bspec["label_templates"], item, facts)
+            if not row_label and isinstance(item, Mapping):
+                for lbl_k in (
+                    "product_name",
+                    "product",
+                    "card_name",
+                    "xid_activity_name",
+                    "activity_name",
+                    "name",
+                    "batch_name",
+                    "goods_name",
+                    "transaction_name",
+                    "title",
+                ):
+                    cand_lbl = _short_scalar_text(item.get(lbl_k), 60)
+                    if cand_lbl:
+                        row_label = cand_lbl
+                        break
+            if not row_label:
+                row_label = str(row_def.get("name") or cid)
+
+            # Row status & status_text aligned with locate_query.js
+            row_status: Any = None
+            row_status_text: str | None = None
+            if isinstance(item, Mapping):
+                if bspec is not None and bspec.get("status_none"):
+                    row_status = None
+                    st_txt_fld = bspec.get("status_text_field")
+                    if st_txt_fld:
+                        row_status_text = _short_scalar_text(extract_dot_path(item, str(st_txt_fld)), 60)
+                else:
+                    st_fld = str(bspec.get("status_field")) if (bspec and bspec.get("status_field")) else "status"
+                    raw_st = extract_dot_path(item, st_fld)
+                    st_txt = _short_scalar_text(raw_st, 40)
+                    if st_txt is not None:
+                        row_status = int(st_txt) if re.fullmatch(r"-?[0-9]{1,9}", st_txt) else st_txt
+
+            # Row times & boolean after_cutoff aligned with locate_query.js
+            row_times: dict[str, str] = {}
+            event_ms: int | None = None
+            if isinstance(item, Mapping):
+                if bspec is not None and bspec.get("times"):
+                    ev_name = bspec.get("event_time")
+                    for t_name, t_fld in bspec["times"]:
+                        wt = _wall_time_ms(extract_dot_path(item, t_fld))
+                        if wt is not None:
+                            row_times[t_name] = wt[0]
+                            if t_name == ev_name:
+                                event_ms = wt[1]
+                else:
+                    for cand_tk, out_tk in (
+                        ("moments.created", "created"),
+                        ("new_time", "created"),
+                        ("create_time", "created"),
+                        ("bind_time", "bind_time"),
+                        ("apply_time", "created"),
+                        ("clean_apply_time", "created"),
+                        ("bubble_time_s", "bubble"),
+                    ):
+                        wt = _wall_time_ms(extract_dot_path(item, cand_tk))
+                        if wt is not None and out_tk not in row_times:
+                            row_times[out_tk] = wt[0]
+                            if event_ms is None:
+                                event_ms = wt[1]
+            if event_ms is None and cid == "passenger.orders.list" and facts.get("order.new_time"):
+                wt_fb = _wall_time_ms(facts.get("order.new_time"))
+                if wt_fb is not None:
+                    row_times.setdefault("created", wt_fb[0])
+                    event_ms = wt_fb[1]
+            after_cutoff_val: bool | None = (event_ms > cutoff_ms) if (event_ms is not None and cutoff_ms > 0) else None
+
+            # Row foreign-key links (`keys`) for R02 (coupon->order), R09 (worksheet->order), R04 (bill->order), track->order
+            row_keys: dict[str, str] = {}
+            if isinstance(item, Mapping):
+                if bspec is not None and bspec.get("keys"):
+                    for k_ent, k_fld in bspec["keys"]:
+                        k_val = extract_dot_path(item, k_fld)
+                        if k_val in (None, "", "0", 0) and k_ent == "order":
+                            k_val = facts.get("coupon.orderid") or facts.get("coupon.order_id") or item.get("order_id")
+                        k_pfx = TARGET_PREFIXES.get(k_ent, "x")
+                        if isinstance(k_val, str) and k_val.startswith(f"{k_pfx}-") and decode_ref(k_val, k_pfx):
+                            row_keys[k_ent] = k_val
+                        else:
+                            k_enc = encode_ref(k_val, k_pfx)
+                            if k_enc:
+                                row_keys[k_ent] = k_enc
+                elif cid in ("coupon.detail",):
+                    oid_c = item.get("orderid") or item.get("order_id") or facts.get("coupon.order_id")
+                    if isinstance(oid_c, str) and oid_c.startswith("o-") and decode_ref(oid_c, "o"):
+                        row_keys["order"] = oid_c
+                    else:
+                        o_enc = encode_ref(oid_c, "o")
+                        if o_enc:
+                            row_keys["order"] = o_enc
+                if (
+                    bspec is not None
+                    and (bspec.get("self_order_key") or (bspec.get("self_order_key_fallback") and "order" not in row_keys))
+                    and anchor_ref
+                    and anchor_ref.startswith("o-")
+                ):
+                    row_keys["order"] = anchor_ref
+
             row_entry: dict[str, Any] = {
                 "id_ref": iref,
-                "label": str(row_def.get("name") or cid),
-                "status": item.get("status") if isinstance(item, dict) else None,
-                "after_cutoff": None,
+                "label": row_label,
+                "status": row_status,
+                "after_cutoff": after_cutoff_val,
                 "owner_check": owner_check,
-                "keys": {},
+                "keys": row_keys,
             }
+            if row_status_text is not None:
+                row_entry["status_text"] = row_status_text
+            if row_times:
+                row_entry["times"] = row_times
+            if bspec is not None and bspec.get("exists_field") and isinstance(item, Mapping):
+                ex_fld = str(bspec["exists_field"])
+                chk_src = orig_root_obj if orig_root_obj is not None else item
+                ex_obj = chk_src.get(ex_fld)
+                row_entry["exists"] = isinstance(ex_obj, Mapping) and len(ex_obj) > 0
+            if cid == "driver.track_points" and isinstance(item, Mapping):
+                row_entry["points"] = deepcopy(item.get("_points") if isinstance(item.get("_points"), Mapping) else {})
+                row_entry["track"] = deepcopy(item.get("_track") if isinstance(item.get("_track"), Mapping) else {})
+                row_entry["track_partial"] = bool(item.get("_track_partial"))
             if facts:
                 row_entry["facts"] = facts
             if cut_fields:
@@ -1070,10 +1821,43 @@ class FactFabricKernel:
                 if item.get("xid") or item.get("act_id"):
                     row_entry["_xid"] = str(item.get("xid") or item.get("act_id"))
                 if cid == "passenger.orders.list":
-                    row_entry["_raw_order"] = deepcopy(item.get("raw") if isinstance(item.get("raw"), dict) else item)
+                    raw_ord_copy = deepcopy(item.get("raw") if isinstance(item.get("raw"), dict) else item)
+                    if isinstance(item.get("_track_ctx"), dict):
+                        raw_ord_copy["_track_ctx"] = deepcopy(item["_track_ctx"])
+                    if isinstance(item.get("moments"), dict):
+                        raw_ord_copy["moments"] = deepcopy(item["moments"])
+                    row_entry["_raw_order"] = raw_ord_copy
+                    row_entry["_order_ctx"] = deepcopy(
+                        item["_track_ctx"] if isinstance(item.get("_track_ctx"), dict) else raw_ord_copy
+                    )
                     if isinstance(item.get("data"), dict):
                         row_entry["_derived_data"] = deepcopy(item["data"])
             out_rows.append(row_entry)
+
+        # Enforce ROWS_PER_SECTION_MAX = 500 (never dropping the anchor row if present beyond index 499)
+        truncated = False
+        if len(out_rows) > ROWS_PER_SECTION_MAX:
+            truncated = True
+            kept = out_rows[:ROWS_PER_SECTION_MAX]
+            if anchor_ref and not any(r.get("id_ref") == anchor_ref for r in kept):
+                 tail_hit = next((r for r in out_rows[ROWS_PER_SECTION_MAX:] if r.get("id_ref") == anchor_ref), None)
+                 if tail_hit is not None:
+                     kept[-1] = tail_hit
+            out_rows = kept
+
+        provider_cap = int(bspec["provider_cap"]) if (bspec and bspec.get("provider_cap")) else None
+        provider_capped = bool(provider_cap is not None and len(raw_items) >= provider_cap)
+        track_incomplete = bool(
+            cid == "driver.track_points"
+            and any(isinstance(r, Mapping) and r.get("track_partial") is True for r in out_rows)
+        )
+        complete = (
+            bool(all_pages_ok)
+            and not truncated
+            and not provider_capped
+            and not track_incomplete
+            and (source_total <= len(out_rows) if (source_total is not None and is_paged) else True)
+        )
 
         fk_scan_items = list(raw_items)
         if orig_parsed_body is not None and orig_parsed_body is not parsed_body:
@@ -1106,7 +1890,7 @@ class FactFabricKernel:
             except Exception:  # noqa: BLE001
                 pass
 
-        return out_rows, source_total, True, conflicts, derived_fks
+        return out_rows, source_total, complete, conflicts, derived_fks
 
     @staticmethod
     def _strip_internal_fields(section: dict[str, Any]) -> dict[str, Any]:
@@ -1126,11 +1910,15 @@ class FactFabricKernel:
         transport: AsyncTransport,
         *,
         now_ms: int | None = None,
+        storage_scope: str | None = None,
     ) -> dict[str, Any]:
         """Execute a `locate-query-request/v2` request over the 4-edge Capability DAG."""
         t_start = int(time.time() * 1000) if now_ms is None else int(now_ms)
         t_perf0 = time.perf_counter()
+        eff_storage_scope = str(storage_scope or self.storage_scope or "default")
 
+        if isinstance(request, dict) and request.get("schema") == REQUEST_SCHEMA_V1:
+            return self._rejected_envelope(request, "REQUEST_V1_RETIRED", t_start)
         if not isinstance(request, dict) or request.get("schema") != REQUEST_SCHEMA_V2:
             return self._rejected_envelope(request, "REQUEST_SCHEMA", t_start)
 
@@ -1175,7 +1963,20 @@ class FactFabricKernel:
         if len(set(asked)) != len(asked):
             return self._rejected_envelope(request, "CAPABILITY_DUPLICATE", t_start)
 
-        req_infos_raw = request.get("requested_infos")
+        effective_params_raw = (
+            request.get("query_params")
+            if isinstance(request.get("query_params"), Mapping)
+            else request.get("params")
+        )
+        effective_params: dict[str, Any] = (
+            dict(effective_params_raw) if isinstance(effective_params_raw, Mapping) else {}
+        )
+
+        req_infos_raw = (
+            request.get("requested_infos")
+            if request.get("requested_infos") is not None
+            else effective_params.get("requested_infos")
+        )
         requested_infos: set[str] | None = None
         if req_infos_raw is not None:
             if not isinstance(req_infos_raw, list) or any(
@@ -1184,7 +1985,7 @@ class FactFabricKernel:
                 return self._rejected_envelope(request, "REQUESTED_INFOS_INVALID", t_start)
             requested_infos = {x.strip() for x in req_infos_raw}
 
-        # Parse all 12 anchor & target entity types
+        # Parse all 12 anchor & target entity types (`anchor.status` strictly in FOUND | NOT_OWNED | UNKNOWN)
         anchor_in = request.get("anchor") if isinstance(request.get("anchor"), dict) else None
         anchor_type: str | None = None
         anchor_ref: str | None = None
@@ -1202,7 +2003,7 @@ class FactFabricKernel:
             targets[atype] = anchor_ref
             anchor_out = {
                 "node_id": f"{atype}:{anchor_ref}",
-                "status": "UNKNOWN" if atype in ("order", "coupon") else "DIRECT_KEY",
+                "status": "UNKNOWN",
             }
         raw_targets = request.get("targets")
         if isinstance(raw_targets, dict):
@@ -1227,7 +2028,9 @@ class FactFabricKernel:
         targets_raw: dict[str, str] = {
             tk: dec for tk, tv in targets.items() for dec in (decode_ref(tv),) if dec
         }
-        query_params = request.get("query_params") if isinstance(request.get("query_params"), dict) else {}
+        query_params: dict[str, Any] = {
+            k: v for k, v in effective_params.items() if k != "requested_infos"
+        }
 
         # 1) COVERS pruning: identify capabilities covered by a superset capability also in `asked`
         covered_by_superset: dict[str, str] = {}
@@ -1266,12 +2069,21 @@ class FactFabricKernel:
         tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         preprocess_fn, _, project_derived_fn = _load_normalizers_v2()
 
+        def _append_gap(g: dict[str, Any]) -> None:
+            if g not in gaps:
+                gaps.append(g)
+
+        def _append_conflict(c_entry: dict[str, Any]) -> None:
+            if c_entry not in conflicts:
+                conflicts.append(c_entry)
+
         async def _call_single(
             cid: str, eff_anchor_ref: str, extra_params: dict[str, Any] | None = None
         ) -> dict[str, Any]:
             nonlocal reads_counter
             row = self.caps[cid]
             fl = (row.get("service") or {}).get("failure") or {}
+            src_cid, src_via, _ = self._source_meta_for_row(row)
             base = {
                 "entity": row.get("entity"),
                 "kind": row.get("kind"),
@@ -1280,7 +2092,16 @@ class FactFabricKernel:
             if not self._is_connected_for(row, reader):
                 return {**base, "state": "NOT_CONNECTED", "reason": "NOT_CONNECTED", "rows": []}
 
-            snap_key = self._snapshot_key(cid, subject_ref, cutoff_at, eff_anchor_ref)
+            snap_key = self._snapshot_key(
+                cid,
+                subject_ref,
+                cutoff_at,
+                eff_anchor_ref,
+                storage_scope=eff_storage_scope,
+                targets=targets,
+                query_params=query_params,
+                extra_params=extra_params,
+            )
 
             async def _network_fetch() -> dict[str, Any]:
                 nonlocal reads_counter
@@ -1289,25 +2110,46 @@ class FactFabricKernel:
                 sent_ms = int(t_start + (time.perf_counter() - t_perf0) * 1000)
                 eff_anchor_id = decode_ref(eff_anchor_ref) if eff_anchor_ref else None
                 eff_targets_raw = dict(targets_raw)
+                eff_targets = dict(targets)
                 if extra_params and isinstance(extra_params.get("derived_targets_raw"), Mapping):
                     for dtk, dtv in extra_params["derived_targets_raw"].items():
                         if dtv and dtk not in eff_targets_raw:
                             eff_targets_raw[str(dtk)] = str(dtv)
+                            tpfx = TARGET_PREFIXES.get(str(dtk))
+                            if tpfx and str(dtk) not in eff_targets:
+                                enc_t = encode_ref(str(dtv), tpfx)
+                                if enc_t:
+                                    eff_targets[str(dtk)] = enc_t
 
-                req_spec = {
+                order_row_ctx = None
+                if extra_params:
+                    order_row_ctx = (
+                        extra_params.get("order_row")
+                        if isinstance(extra_params.get("order_row"), Mapping)
+                        else (
+                            extra_params.get("order_ctx")
+                            if isinstance(extra_params.get("order_ctx"), Mapping)
+                            else None
+                        )
+                    )
+
+                req_spec: dict[str, Any] = {
                     "capability_id": cid,
                     "subject_digits": raw_pid,
                     "account_uid": str(int(raw_pid) + PASSPORT_BIT),
                     "subject_ref": subject_ref,
                     "anchor_ref": eff_anchor_ref or None,
                     "anchor_id": eff_anchor_id,
-                    "targets": dict(targets),
+                    "targets": eff_targets,
                     "targets_raw": eff_targets_raw,
                     "query_params": dict(query_params),
                     "cutoff_at": cutoff_at,
                     "cutoff_ms": cutoff_ms,
                     "extra": extra_params or {},
                 }
+                if order_row_ctx is not None:
+                    req_spec["order_row"] = order_row_ctx
+
                 t_sec = self._timeout_s(cid)
                 try:
                     http_status, body = await asyncio.wait_for(transport(cid, req_spec), timeout=t_sec)
@@ -1319,8 +2161,11 @@ class FactFabricKernel:
                     )
 
                 if http_status != 200:
+                    err_reason = f"HTTP_{http_status}"
+                    if http_status == 499 and isinstance(body, Mapping) and body.get("errmsg"):
+                        err_reason = str(body["errmsg"])[:64]
                     return self._failed_section(
-                        row, read_id, sent_ms, "FAILED", f"HTTP_{http_status}", fl, http_status=http_status
+                        row, read_id, sent_ms, "FAILED", err_reason, fl, http_status=http_status
                     )
 
                 try:
@@ -1331,6 +2176,11 @@ class FactFabricKernel:
                 orig_parsed = parsed
                 call = (row.get("service") or {}).get("call") or {}
                 if preprocess_fn is not None:
+                    ord_norm_ctx = (
+                        extra_params.get("order_ctx")
+                        if (extra_params and isinstance(extra_params.get("order_ctx"), Mapping))
+                        else order_row_ctx
+                    )
                     is_ok, fail_reason, parsed = preprocess_fn(
                         row,
                         parsed,
@@ -1339,6 +2189,7 @@ class FactFabricKernel:
                         targets_raw=eff_targets_raw,
                         cutoff_ms=cutoff_ms,
                         city_dict=self.city_dict,
+                        order_ctx=ord_norm_ctx,
                     )
                     if not is_ok:
                         return self._failed_section(
@@ -1377,16 +2228,16 @@ class FactFabricKernel:
                                 row, read_id, sent_ms, "FAILED", f"UPSTREAM_ERRNO:{ok_val}", fl
                             )
 
+                # ALWAYS extract full info_defs (`requested_infos=None`) BEFORE caching into SnapshotPool (`[P0-A1]`)!
                 rows, stot, complete, row_conflicts, derived_fks = self._extract_section_rows(
                     row,
                     parsed,
                     raw_pid,
                     eff_anchor_ref or subject_ref,
-                    requested_infos,
+                    None,
                     cutoff_ms,
                     orig_parsed_body=orig_parsed,
                 )
-                conflicts.extend(row_conflicts)
                 return {
                     **base,
                     "state": "READ",
@@ -1401,15 +2252,15 @@ class FactFabricKernel:
                         "valid_for_s": fl.get("valid_for_s"),
                     },
                     "source": {
-                        "capability_id": cid,
+                        "capability_id": src_cid,
                         "host_path": call.get("host_path"),
                         "call_ref": row.get("call_ref"),
-                        "via": None,
+                        "via": src_via,
                         "reads": [
                             {
                                 "read_id": read_id,
                                 "page": 1,
-                                "status": "OK",
+                                "status": "OK" if complete else "PARTIAL",
                                 "read_at": _iso_utc(sent_ms),
                                 "source_total": stot,
                                 "rows": len(rows),
@@ -1420,9 +2271,14 @@ class FactFabricKernel:
                     },
                     "rows": rows,
                     "_derived_fks": derived_fks,
+                    "_row_conflicts": row_conflicts,
                 }
 
             sec, from_cache = await self.pool.get_or_fetch(snap_key, self._ttl_s(cid), _network_fetch)
+            for rc_entry in sec.get("_row_conflicts") or []:
+                if isinstance(rc_entry, dict):
+                    _append_conflict(deepcopy(rc_entry))
+            sec = self._project_section_requested_infos(cid, sec, requested_infos)
             if from_cache and isinstance(sec.get("read"), dict):
                 sec["read"]["cache_hit"] = True
 
@@ -1625,7 +2481,7 @@ class FactFabricKernel:
                     for ip in (row.get("inputs") or [])
                 }
                 needs_order_row_context = (
-                    (builder == "PLUTUS_ORDER_STRATEGY" and not targets.get("city"))
+                    (builder == "PLUTUS_ORDER_STRATEGY" and (not targets.get("city") or not targets.get("product")))
                     or (builder == "CASHIER_ES" and not targets.get("coupon_batch"))
                     or builder in ("OXYGEN_FEATURE", "ESP_INFO_QUERY")
                     or cid == "driver.track_points"
@@ -1640,9 +2496,23 @@ class FactFabricKernel:
                 )
                 if has_verified_order_snapshot and "passenger.orders.list" not in asked_set:
                     raw_ord = anchor_snapshot.get("raw_item") if isinstance(anchor_snapshot, dict) else None
-                    return await _call_single(
-                        cid, ord_ref, {"order_row": raw_ord} if isinstance(raw_ord, dict) else None
-                    )
+                    snap_extra: dict[str, Any] = {}
+                    if isinstance(raw_ord, dict):
+                        snap_extra["order_row"] = raw_ord
+                        snap_extra["order_ctx"] = raw_ord
+                        snap_dtr: dict[str, str] = {}
+                        s_drv = raw_ord.get("driver_id") or raw_ord.get("driverId") or raw_ord.get("did")
+                        if s_drv and str(s_drv).strip() not in ("", "0"):
+                            snap_dtr["driver"] = str(s_drv).strip()
+                        s_city = raw_ord.get("area") or raw_ord.get("city_id") or raw_ord.get("district")
+                        if s_city and str(s_city).strip() not in ("", "0"):
+                            snap_dtr["city"] = str(s_city).strip()
+                        s_prod = raw_ord.get("product_id") or raw_ord.get("business_id")
+                        if s_prod and str(s_prod).strip() not in ("", "0"):
+                            snap_dtr["product"] = str(s_prod).strip()
+                        if snap_dtr:
+                            snap_extra["derived_targets_raw"] = snap_dtr
+                    return await _call_single(cid, ord_ref, snap_extra or None)
 
                 if needs_order_row_context:
                     olist_sec = await _ensure_task("passenger.orders.list")
@@ -1655,7 +2525,7 @@ class FactFabricKernel:
                         None,
                     )
                     if owned_hit is None:
-                        gaps.append(
+                        _append_gap(
                             {
                                 "code": "KEY_MISSING",
                                 "entity_type": str(row.get("entity") or "order").lower(),
@@ -1664,14 +2534,33 @@ class FactFabricKernel:
                         )
                         return {**base, "state": "NOT_READ", "reason": "ANCHOR_NOT_OWNED", "rows": []}
                     raw_ord_obj = owned_hit.get("_raw_order") if isinstance(owned_hit.get("_raw_order"), dict) else {}
-                    extra_ctx: dict[str, Any] = {"order_row": raw_ord_obj}
+                    ord_track_ctx = (
+                        owned_hit.get("_order_ctx")
+                        if isinstance(owned_hit.get("_order_ctx"), dict)
+                        else raw_ord_obj
+                    )
+                    extra_ctx: dict[str, Any] = {
+                        "order_row": raw_ord_obj,
+                        "order_ctx": ord_track_ctx,
+                    }
                     derived_tr: dict[str, str] = {}
-                    drv_from_ord = raw_ord_obj.get("driver_id") or raw_ord_obj.get("driverId") or raw_ord_obj.get("did")
+                    drv_from_ord = (
+                        raw_ord_obj.get("driver_id")
+                        or raw_ord_obj.get("driverId")
+                        or raw_ord_obj.get("did")
+                        or (ord_track_ctx.get("driver_id") if isinstance(ord_track_ctx, Mapping) else None)
+                    )
                     if drv_from_ord and str(drv_from_ord).strip() not in ("", "0"):
                         derived_tr["driver"] = str(drv_from_ord).strip()
                     city_from_ord = raw_ord_obj.get("area") or raw_ord_obj.get("city_id") or raw_ord_obj.get("district")
                     if city_from_ord and str(city_from_ord).strip() not in ("", "0"):
                         derived_tr["city"] = str(city_from_ord).strip()
+                    prod_from_ord = _resolve_plutus_product_str(
+                        raw_ord_obj.get("product_id"),
+                        raw_ord_obj.get("business_id") or (owned_hit.get("facts") or {}).get("order.business_id"),
+                    )
+                    if prod_from_ord:
+                        derived_tr["product"] = prod_from_ord
                     if builder == "CASHIER_ES" and not targets.get("coupon_batch"):
                         b_raw, _ = await _derive_fk_from_edges(
                             derives + DEFAULT_SUBJECT_DERIVATIONS["COUPON_BATCH"], "coupon_batch_id"
@@ -1694,7 +2583,7 @@ class FactFabricKernel:
                     None,
                 )
                 if owned_hit is None:
-                    gaps.append(
+                    _append_gap(
                         {
                             "code": "KEY_MISSING",
                             "entity_type": str(row.get("entity") or "order").lower(),
@@ -1812,7 +2701,10 @@ class FactFabricKernel:
             # 5) City-derived PASSENGER / PLATFORM_RULE capabilities (`pricing.city_product_opening`, `passenger.welfare.rule_and_records`)
             if (
                 cid in ("pricing.city_product_opening", "passenger.welfare.rule_and_records")
-                and not targets.get("city")
+                and (
+                    not targets.get("city")
+                    or (cid == "pricing.city_product_opening" and not targets.get("product"))
+                )
                 and "passenger.orders.list" in asked_set
             ):
                 city_raw, osec = await _derive_fk_from_edges(
@@ -1820,32 +2712,60 @@ class FactFabricKernel:
                     "city_id",
                 )
                 extra_city: dict[str, Any] = {}
-                if city_raw:
-                    extra_city["derived_targets_raw"] = {"city": city_raw}
+                derived_city_tr: dict[str, str] = {}
+                if city_raw and not targets.get("city"):
+                    derived_city_tr["city"] = city_raw
                 if osec and (osec.get("rows") or []):
-                    first_owned = next(
-                        (
-                            r0
-                            for r0 in osec["rows"]
-                            if isinstance(r0, dict) and r0.get("owner_check") == "OWNED_BY_SUBJECT"
-                        ),
-                        None,
-                    )
-                    if first_owned and isinstance(first_owned.get("_raw_order"), dict):
-                        extra_city["order_row"] = first_owned["_raw_order"]
-                eff_city_ref = (encode_ref(city_raw, "g") if city_raw else None) or (
-                    "GLOBAL" if self._scope_of(cid) == "GLOBAL_DICT" else subject_ref
+                    ord_target_ref = targets.get("order")
+                    chosen_owned = None
+                    if ord_target_ref:
+                        chosen_owned = next(
+                            (
+                                r0
+                                for r0 in osec["rows"]
+                                if isinstance(r0, dict)
+                                and r0.get("id_ref") == ord_target_ref
+                                and r0.get("owner_check") == "OWNED_BY_SUBJECT"
+                            ),
+                            None,
+                        )
+                    if chosen_owned is None:
+                        chosen_owned = next(
+                            (
+                                r0
+                                for r0 in osec["rows"]
+                                if isinstance(r0, dict) and r0.get("owner_check") == "OWNED_BY_SUBJECT"
+                            ),
+                            None,
+                        )
+                    if chosen_owned and isinstance(chosen_owned.get("_raw_order"), dict):
+                        ro_city = chosen_owned["_raw_order"]
+                        extra_city["order_row"] = ro_city
+                        if not targets.get("product"):
+                            p_resolved = _resolve_plutus_product_str(
+                                ro_city.get("product_id"),
+                                ro_city.get("business_id") or (chosen_owned.get("facts") or {}).get("order.business_id"),
+                            )
+                            if p_resolved:
+                                derived_city_tr["product"] = p_resolved
+                if derived_city_tr:
+                    extra_city["derived_targets_raw"] = derived_city_tr
+                eff_city_ref = (
+                    targets.get("city")
+                    or (encode_ref(city_raw, "g") if city_raw else None)
+                    or ("GLOBAL" if self._scope_of(cid) == "GLOBAL_DICT" else subject_ref)
                 )
                 return await _call_single(cid, eff_city_ref, extra_city or None)
 
-            # 6) Standard PASSENGER / SCENE / GLOBAL_DICT capability
+            # 6) Standard PASSENGER / SCENE / GLOBAL_DICT capability (NEVER short-circuit `q_suffix` when `targets.city` is present!)
             if self._scope_of(cid) == "GLOBAL_DICT":
                 q_suffix = (
                     f"q:{hashlib.sha1(json.dumps(query_params, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:12]}"
                     if query_params
                     else ""
                 )
-                eff_ref = targets.get("city") or q_suffix or "GLOBAL"
+                base_ref = targets.get("city") or "GLOBAL"
+                eff_ref = f"{base_ref}|{q_suffix}" if q_suffix else base_ref
             else:
                 eff_ref = targets.get("city") or subject_ref
             return await _call_single(cid, eff_ref)
@@ -1863,17 +2783,84 @@ class FactFabricKernel:
         for cid in asked:
             sections[cid] = self._strip_internal_fields(tasks[cid].result())
 
-        # Update anchor status from anchor list (or verified anchor_snapshot)
-        if anchor_type == "order" and anchor_out is not None:
-            if "passenger.orders.list" in tasks:
-                osec = tasks["passenger.orders.list"].result()
-                hit = next((r0 for r0 in (osec.get("rows") or []) if r0.get("id_ref") == anchor_ref), None)
-                if hit is not None:
-                    anchor_out["status"] = "FOUND" if hit.get("owner_check") == "OWNED_BY_SUBJECT" else "NOT_OWNED"
-                elif osec.get("status") == "OK":
-                    anchor_out["status"] = "NOT_IN_LIST"
-            elif has_verified_order_snapshot:
-                anchor_out["status"] = "FOUND"
+        # Emit HISTORY_UNKNOWN for non-empty `passenger.coupons.list` and PARTIAL_LIST gaps for incomplete lists
+        for cid, sec in sections.items():
+            if sec.get("state") != "READ" or sec.get("status") != "OK":
+                continue
+            row_def = self.caps[cid]
+            bspec = self._binding_spec_for_row(row_def)
+            _, _, plan_entity = self._source_meta_for_row(row_def)
+            sec_rows = sec.get("rows") or []
+            if bspec is not None and bspec.get("history_gap") and len(sec_rows) > 0:
+                _append_gap(
+                    {
+                        "code": "HISTORY_UNKNOWN",
+                        "entity_type": plan_entity,
+                        "note": "当前态，不是进线时点的状态",
+                    }
+                )
+            rd_meta = sec.get("read") if isinstance(sec.get("read"), Mapping) else {}
+            if rd_meta.get("complete") is False and cid != "driver.track_points":
+                part_reason = (
+                    "PROVIDER_ROW_CAP"
+                    if (cid == "passenger.orders.list" and len(sec_rows) >= ORDER_PROVIDER_ROW_CAP)
+                    else ("ROW_CAP" if len(sec_rows) >= ROWS_PER_SECTION_MAX else "PAGE_CAP")
+                )
+                _append_gap(
+                    {
+                        "code": "PARTIAL_LIST",
+                        "entity_type": plan_entity,
+                        "reason": part_reason,
+                    }
+                )
+
+        # Update anchor status strictly in ("FOUND", "NOT_OWNED", "UNKNOWN") + emit KEY_MISSING gap on missing order anchor
+        if anchor_out is not None and anchor_type and anchor_ref:
+            if anchor_type == "order":
+                if "passenger.orders.list" in sections:
+                    osec = sections["passenger.orders.list"]
+                    hit = next((r0 for r0 in (osec.get("rows") or []) if r0.get("id_ref") == anchor_ref), None)
+                    if hit is not None:
+                        anchor_out["status"] = (
+                            "FOUND"
+                            if hit.get("owner_check") == "OWNED_BY_SUBJECT"
+                            else ("NOT_OWNED" if hit.get("owner_check") == "NOT_OWNED" else "UNKNOWN")
+                        )
+                    elif osec.get("status") == "OK":
+                        anchor_out["status"] = "UNKNOWN"
+                        ord_complete = bool((osec.get("read") or {}).get("complete"))
+                        _append_gap(
+                            {
+                                "code": "KEY_MISSING",
+                                "entity_type": "order",
+                                "node_id": f"order:{anchor_ref}",
+                                "reason": "NOT_IN_SUBJECT_30D_LIST" if ord_complete else "PARTIAL_LIST",
+                            }
+                        )
+                elif has_verified_order_snapshot:
+                    anchor_out["status"] = "FOUND"
+            elif anchor_type == "coupon":
+                for c_cid in ("passenger.coupons.list", "coupon.detail"):
+                    csec = sections.get(c_cid)
+                    if not isinstance(csec, Mapping) or csec.get("status") != "OK":
+                        continue
+                    c_hit = next((r0 for r0 in (csec.get("rows") or []) if r0.get("id_ref") == anchor_ref), None)
+                    if c_hit is not None:
+                        if c_hit.get("owner_check") == "NOT_OWNED":
+                            anchor_out["status"] = "NOT_OWNED"
+                        elif c_hit.get("owner_check") == "OWNED_BY_SUBJECT" or c_cid == "coupon.detail":
+                            anchor_out["status"] = "FOUND"
+                        break
+            else:
+                for s_cid, sec in sections.items():
+                    if sec.get("state") != "READ" or sec.get("status") != "OK":
+                        continue
+                    _, _, p_ent = self._source_meta_for_row(self.caps[s_cid])
+                    if p_ent == anchor_type or str(sec.get("entity") or "").lower() == anchor_type:
+                        e_hit = next((r0 for r0 in (sec.get("rows") or []) if r0.get("id_ref") == anchor_ref), None)
+                        if e_hit is not None:
+                            anchor_out["status"] = "NOT_OWNED" if e_hit.get("owner_check") == "NOT_OWNED" else "FOUND"
+                            break
 
         any_partial = any(
             s.get("status") in ("FAILED", "TIMEOUT")
@@ -1881,13 +2868,57 @@ class FactFabricKernel:
             for s in sections.values()
         )
         elapsed_ms = max(0, int((time.perf_counter() - t_perf0) * 1000))
-        node_ids = sorted(
-            f"{str(s.get('entity') or '').lower()}:{r0.get('id_ref')}"
-            for s in sections.values()
-            for r0 in (s.get("rows") or [])
-            if isinstance(r0, dict) and r0.get("id_ref")
-        )
-        net_digest = hashlib.sha256(json.dumps([node_ids, []], ensure_ascii=False).encode("utf-8")).hexdigest()
+
+        # Assemble canonical nodeIds, cross-entity relations (R02, R04, R09), and sha256-prefixed network_digest
+        node_ids_set: set[str] = set()
+        row_triples: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for s_cid, s in sections.items():
+            if s.get("state") != "READ":
+                continue
+            _, _, plan_entity = self._source_meta_for_row(self.caps[s_cid])
+            src_meta = s.get("source") if isinstance(s.get("source"), Mapping) else {}
+            for r0 in s.get("rows") or []:
+                if isinstance(r0, dict) and isinstance(r0.get("id_ref"), str) and r0["id_ref"]:
+                    nid = f"{plan_entity}:{r0['id_ref']}"
+                    node_ids_set.add(nid)
+                    row_triples.append((plan_entity, r0, dict(src_meta)))
+
+        relations: list[dict[str, Any]] = []
+        for plan_entity, r0, src_meta in row_triples:
+            r_keys = r0.get("keys") if isinstance(r0.get("keys"), Mapping) else {}
+            from_nid = f"{plan_entity}:{r0['id_ref']}"
+            for k_ent, k_ref in r_keys.items():
+                rel_spec = RELATION_SPECS.get((plan_entity, str(k_ent)))
+                if rel_spec is None:
+                    continue
+                target_nid = f"{k_ent}:{k_ref}"
+                if target_nid not in node_ids_set:
+                    continue
+                rel_id, rel_from, _, rel_type, join_key, confidence, resp_path = rel_spec
+                fwd = rel_from == plan_entity
+                ev: dict[str, Any] = {
+                    "capability_id": src_meta.get("capability_id"),
+                    "host_path": src_meta.get("host_path"),
+                }
+                if resp_path:
+                    ev["response_path"] = resp_path
+                edge = {
+                    "from": from_nid if fwd else target_nid,
+                    "to": target_nid if fwd else from_nid,
+                    "type": rel_type,
+                    "relation_id": rel_id,
+                    "join_key": join_key,
+                    "confidence": confidence,
+                    "evidence": ev,
+                }
+                if not any(
+                    x["from"] == edge["from"] and x["to"] == edge["to"] and x["relation_id"] == rel_id
+                    for x in relations
+                ):
+                    relations.append(edge)
+
+        node_ids = sorted(node_ids_set)
+        net_digest = _compute_network_digest(node_ids, relations)
 
         echo: dict[str, Any] = {
             "request_id": request.get("request_id"),
@@ -1933,7 +2964,7 @@ class FactFabricKernel:
             },
             "anchor": anchor_out,
             "capabilities": sections,
-            "relations": [],
+            "relations": relations,
             "gaps": gaps,
             "conflicts": conflicts,
             "network_digest": net_digest,
@@ -1951,6 +2982,7 @@ class FactFabricKernel:
         http_status: int | None = None,
     ) -> dict[str, Any]:
         call = (row.get("service") or {}).get("call") or {}
+        src_cid, src_via, _ = self._source_meta_for_row(row)
         rd_item: dict[str, Any] = {
             "read_id": read_id,
             "page": 1,
@@ -1979,24 +3011,48 @@ class FactFabricKernel:
                 "valid_for_s": fl.get("valid_for_s"),
             },
             "source": {
-                "capability_id": row["capability_id"],
+                "capability_id": src_cid,
                 "host_path": call.get("host_path"),
                 "call_ref": row.get("call_ref"),
-                "via": None,
+                "via": src_via,
                 "reads": [rd_item],
             },
             "rows": [],
         }
 
-    def _rejected_envelope(self, request: Any, reason: str, now_ms: int) -> dict[str, Any]:
+    def _timeout_envelope(
+        self,
+        request: Any,
+        reason: str = "RUN_BUDGET_EXCEEDED",
+        now_ms: int | None = None,
+        elapsed_ms: int = 45000,
+    ) -> dict[str, Any]:
+        t_now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         req = request if isinstance(request, dict) else {}
+        subj_obj = req.get("subject") if isinstance(req.get("subject"), dict) else {}
+        raw_caps = req.get("capabilities") if isinstance(req.get("capabilities"), list) else []
+        asked_ids = [str(c["capability_id"] if isinstance(c, dict) else c) for c in raw_caps if c]
+        echo: dict[str, Any] = {
+            "request_id": req.get("request_id"),
+            "task_id": req.get("task_id"),
+            "issue_key": req.get("issue_key"),
+            "issue_id": req.get("issue_id"),
+            "subject_digest": subj_obj.get("digest"),
+            "cutoff_at": req.get("cutoff_at"),
+            "source_binding": req.get("source_binding") or {"scope_ref": None, "source_revision": None},
+            "capabilities": asked_ids,
+        }
+        if "reader" in req:
+            echo["reader"] = req.get("reader")
+        if req.get("read_when") is not None:
+            echo["read_when"] = req.get("read_when")
         return {
             "schema": SCHEMA_V2,
-            "request_echo": {"request_id": req.get("request_id"), "capabilities": []},
+            "request_echo": echo,
             "provider": {
                 "app_id": "fact-fabric-native/v2",
                 "workflow_id": "fact-fabric-asyncio-dag",
-                "workflow_run_id": "",
+                "workflow_run_id": str(req.get("request_id") or ""),
                 "plan_revision": "fact-fabric-v2.0",
                 "catalog": {
                     "source": "STORE",
@@ -2006,6 +3062,48 @@ class FactFabricKernel:
                     "content_sha256": self.content_sha256,
                     "read": {"op": "table"},
                     "note_code": None,
+                },
+                "run": {
+                    "status": "TIMEOUT",
+                    "reason": reason,
+                    "reads_used": 0,
+                    "elapsed_ms": elapsed_ms,
+                    "answered_at": _iso_utc(t_now),
+                },
+            },
+            "anchor": None,
+            "capabilities": {},
+            "relations": [],
+            "gaps": [{"code": "CALL_FAILED", "reason": reason}],
+            "conflicts": [],
+            "network_digest": _compute_network_digest([], []),
+        }
+
+    def _rejected_envelope(
+        self,
+        request: Any,
+        reason: str,
+        now_ms: int,
+        *,
+        catalog_note_code: str | None = None,
+    ) -> dict[str, Any]:
+        req = request if isinstance(request, dict) else {}
+        return {
+            "schema": SCHEMA_V2,
+            "request_echo": {"request_id": req.get("request_id"), "capabilities": []},
+            "provider": {
+                "app_id": "fact-fabric-native/v2",
+                "workflow_id": "fact-fabric-asyncio-dag",
+                "workflow_run_id": str(req.get("request_id") or ""),
+                "plan_revision": "fact-fabric-v2.0",
+                "catalog": {
+                    "source": "STORE",
+                    "table": "support.trigger.capability.catalog",
+                    "stored_as": "trigger.capability.catalog",
+                    "version": None if catalog_note_code else self.catalog_version,
+                    "content_sha256": None if catalog_note_code else self.content_sha256,
+                    "read": {"op": "table"},
+                    "note_code": catalog_note_code,
                 },
                 "run": {
                     "status": "REJECTED",
@@ -2020,5 +3118,5 @@ class FactFabricKernel:
             "relations": [],
             "gaps": [],
             "conflicts": [],
-            "network_digest": hashlib.sha256(b"[[],[]]").hexdigest(),
+            "network_digest": _compute_network_digest([], []),
         }

@@ -25,6 +25,8 @@ from urllib.parse import quote
 
 import httpx
 
+from catalog_engine.city_dict_371 import BUNDLED_371_CITY_DICT
+
 CN_TZ = timezone(timedelta(hours=8))
 PASSPORT_BIT = 1 << 48
 LETTERS = "abcdefghij"
@@ -240,16 +242,21 @@ def _get_secret(secrets: Mapping[str, Any] | None, name: str) -> str:
 
 
 def _load_default_371_city_dict() -> dict[int, dict[str, Any]]:
+    merged: dict[int, dict[str, Any]] = {k: dict(v) for k, v in BUNDLED_371_CITY_DICT.items()}
     seed_p = Path(__file__).resolve().parents[1] / "seeds" / "city_pricing_opening_catalog_v1.json"
     if seed_p.is_file():
         try:
             doc = json.loads(seed_p.read_text(encoding="utf-8"))
             rows = doc.get("rows") or []
-            if rows:
-                return {int(r["area"]): r for r in rows if isinstance(r, dict) and isinstance(r.get("area"), int)}
+            for r in rows:
+                if isinstance(r, dict) and isinstance(r.get("area"), int):
+                    area = int(r["area"])
+                    base = dict(merged.get(area) or {})
+                    base.update(r)
+                    merged[area] = base
         except Exception:  # noqa: BLE001
             pass
-    return DEFAULT_CITY_FALLBACK
+    return merged if merged else dict(DEFAULT_CITY_FALLBACK)
 
 
 FULL_371_CITY_DICT: dict[int, dict[str, Any]] = _load_default_371_city_dict()
@@ -397,32 +404,117 @@ def _extract_order_context(order_row: Mapping[str, Any] | None) -> dict[str, str
     raw = order_row.get("raw") if isinstance(order_row.get("raw"), Mapping) else (
         order_row.get("_raw_extra") if isinstance(order_row.get("_raw_extra"), Mapping) else order_row
     )
+    track_ctx = order_row.get("_track_ctx") if isinstance(order_row.get("_track_ctx"), Mapping) else {}
+    moments = (
+        order_row.get("moments")
+        if isinstance(order_row.get("moments"), Mapping)
+        else (track_ctx.get("moments") if isinstance(track_ctx.get("moments"), Mapping) else {})
+    )
     facts = order_row.get("facts") if isinstance(order_row.get("facts"), Mapping) else {}
 
-    def _pick(rk: str, fk: str | None = None) -> str | None:
-        v = raw.get(rk) if isinstance(raw, Mapping) and rk in raw else (facts.get(fk) if fk and fk in facts else None)
-        if v is None or v == "":
-            return None
-        return str(v)
+    def _pick(*keys: str, moment_key: str | None = None, fact_key: str | None = None) -> str | None:
+        for rk in keys:
+            for container in (raw, order_row, track_ctx):
+                if isinstance(container, Mapping) and container.get(rk) not in (None, ""):
+                    return str(container[rk])
+        if moment_key and isinstance(moments, Mapping) and moments.get(moment_key) not in (None, ""):
+            return str(moments[moment_key])
+        if fact_key and isinstance(facts, Mapping) and facts.get(fact_key) not in (None, ""):
+            return str(facts[fact_key])
+        return None
 
     pid_raw = _pick("passenger_id")
     if pid_raw and pid_raw.startswith("p-"):
         pid_raw = decode_entity_ref(pid_raw, "p")
+    created_t = _pick("new_time", "create_time", moment_key="created", fact_key="order.new_time")
+    assigned_t = _pick("assigned_time", "strive_time", moment_key="accepted", fact_key="order.assigned_time")
+    arrive_t = _pick("arrive_time", "prepared_time", moment_key="arrived", fact_key="order.prepared_time")
+    begin_t = _pick("begin_charge_time", "begun_time", moment_key="started", fact_key="order.begin_charge_time")
+    finish_t = _pick("finish_time", "finished_time", moment_key="finished", fact_key="order.finished_time")
+    cancel_t = _pick("cancelled_time", "cancel_time", moment_key="cancelled", fact_key="order.cancelled_time")
     return {
         "district": _pick("district"),
         "county": _pick("county"),
-        "driver_id": _pick("driver_id"),
+        "driver_id": _pick("driver_id", "driverId", "did"),
         "product_id": _pick("product_id"),
         "area": _pick("area"),
         "type": _pick("type"),
-        "business_id": _pick("business_id"),
+        "business_id": _pick("business_id", fact_key="order.business_id"),
         "channel": _pick("channel"),
         "airport_type": _pick("airport_type"),
         "railway_type": _pick("railway_type"),
         "carpool_type": _pick("carpool_type"),
         "order_passenger_id": pid_raw,
-        "started_time": _pick("begin_charge_time") or _pick("new_time") or _pick("finish_time"),
+        "created_time": created_t,
+        "assigned_time": assigned_t,
+        "arrive_time": arrive_t,
+        "begin_charge_time": begin_t,
+        "finish_time": finish_t,
+        "cancelled_time": cancel_t,
+        "started_time": begin_t or created_t or finish_t,
     }
+
+
+def compute_order_track_windows(
+    order_ctx: Mapping[str, Any] | None,
+    ref_now_ms: int,
+) -> list[tuple[str, int, int, bool]]:
+    """Compute `[(window_kind, from_ms, to_ms, truncated), ...]` matching `trip_facts.js:windows`."""
+    if not isinstance(order_ctx, Mapping):
+        return []
+    now_s = (int(ref_now_ms) // 1000) * 1000
+    approach_open_ms = 45 * 60_000
+    trip_open_ms = 240 * 60_000
+    max_window_ms = 360 * 60_000
+
+    def _ts(val: Any) -> int | None:
+        if val is None or val == "" or isinstance(val, bool):
+            return None
+        s = str(val).strip()
+        if s.isdigit():
+            n = int(s)
+            if n <= 0:
+                return None
+            return n * 1000 if len(s) <= 10 else n
+        return parse_wall_ms(s)
+
+    acc = _ts(order_ctx.get("assigned_time"))
+    arr = _ts(order_ctx.get("arrive_time"))
+    beg = _ts(order_ctx.get("begin_charge_time"))
+    fin = _ts(order_ctx.get("finish_time"))
+    can = _ts(order_ctx.get("cancelled_time"))
+    cre = _ts(order_ctx.get("created_time"))
+
+    def _cap(start_ms: int, end_opt: int | None, open_ms: int) -> tuple[int, int, bool] | None:
+        raw_end = end_opt if end_opt is not None else (start_ms + open_ms)
+        end_ms = min(raw_end, start_ms + max_window_ms, now_s)
+        if end_ms <= start_ms:
+            return None
+        cut = end_opt is not None and end_ms < min(end_opt, now_s)
+        return start_ms, end_ms, cut
+
+    out: list[tuple[str, int, int, bool]] = []
+    if acc is not None:
+        app_end = min(arr, beg) if (arr is not None and beg is not None) else (arr or beg or can)
+        w_app = _cap(acc, app_end, approach_open_ms)
+        if w_app is not None:
+            out.append(("approach", w_app[0], w_app[1], w_app[2]))
+    end_trip = fin if fin is not None else can
+    if beg is not None and (end_trip is not None or (now_s - beg) <= trip_open_ms):
+        w_trp = _cap(beg, end_trip, trip_open_ms)
+        if w_trp is not None:
+            out.append(("trip", w_trp[0], w_trp[1], w_trp[2]))
+
+    if not out:
+        known = [t for t in (acc, beg, arr, cre, fin, can) if t is not None]
+        if known:
+            lo = min(known)
+            hi = max(known)
+            if hi <= lo:
+                hi = min(lo + approach_open_ms, now_s) if now_s > lo else (lo + 60_000)
+            if hi > lo:
+                out.append(("trip", lo, min(hi, lo + max_window_ms), hi > lo + max_window_ms))
+    return out
 
 
 def _make_template_resolver(
@@ -777,15 +869,30 @@ def build_upstream_http_request(
                 separators=(",", ":"),
             )
         elif auth == "ORDER_GATEWAY" and (cid == "driver.track_points" or "queryDriverPositionByDate" in path_rest):
-            drv_raw = str(extra.get("driver_uid") or iv.get("driver_id") or "1000001")
-            if not drv_raw.isdigit():
-                raise RequestUnbuildableError("TRACK_DRIVER_ID")
+            drv_cand = (
+                extra.get("driver_uid")
+                or extra.get("driver_id")
+                or order_ctx.get("driver_id")
+                or iv.get("driver_id")
+            )
+            drv_raw = str(drv_cand).strip() if drv_cand is not None else ""
+            if not drv_raw or drv_raw == "0" or not drv_raw.isdigit():
+                raise RequestUnbuildableError("MISSING_DRIVER_ID")
             drv_low = int(drv_raw) & ((1 << 48) - 1)
             if drv_low <= 0:
-                raise RequestUnbuildableError("TRACK_DRIVER_UID")
+                raise RequestUnbuildableError("MISSING_DRIVER_ID")
             biz = str(extra.get("biz_type") or order_ctx.get("business_id") or iv.get("product_id") or "260")
-            from_str = str(extra.get("start_time") or beijing_str(cutoff_ms - 1800 * 1000))
-            to_str = str(extra.get("end_time") or beijing_str(cutoff_ms))
+            if extra.get("start_time") and extra.get("end_time"):
+                from_str = str(extra["start_time"])
+                to_str = str(extra["end_time"])
+            else:
+                ws = compute_order_track_windows(order_ctx, max(eff_now_ms, cutoff_ms))
+                if ws:
+                    from_str = beijing_str(min(w[1] for w in ws))
+                    to_str = beijing_str(max(w[2] for w in ws))
+                else:
+                    from_str = beijing_str(cutoff_ms - 3_600_000)
+                    to_str = beijing_str(cutoff_ms)
             url = f"{base_url}{path_rest}"
             body_str = json.dumps(
                 {"uid": drv_low, "startTime": from_str, "endTime": to_str, "bizType": biz},
@@ -1196,6 +1303,127 @@ class FactFabricHttpTransport:
         row_def = req_spec.get("row_def") if isinstance(req_spec.get("row_def"), Mapping) else self.caps.get(capability_id)
         if not isinstance(row_def, Mapping):
             return 400, {"errno": -1, "errmsg": f"UNKNOWN_CAPABILITY:{capability_id}"}
+
+        # Multi-window / 30-min chunked execution for `driver.track_points` (`TRIP_FACTS` parity, <= 12 chunks)
+        if capability_id == "driver.track_points":
+            extra = req_spec.get("extra") if isinstance(req_spec.get("extra"), Mapping) else {}
+            if not (extra.get("start_time") and extra.get("end_time")):
+                order_row_raw = (
+                    req_spec.get("order_row")
+                    if isinstance(req_spec.get("order_row"), Mapping)
+                    else extra.get("order_row")
+                )
+                order_ctx0 = _extract_order_context(order_row_raw)
+                try:
+                    cutoff_ms0 = parse_cutoff_ms(str(req_spec.get("cutoff_at") or ""))
+                except RequestUnbuildableError:
+                    cutoff_ms0 = int(time.time() * 1000)
+                ws = compute_order_track_windows(order_ctx0, max(int(time.time() * 1000), cutoff_ms0))
+                chunk_ms = 30 * 60_000
+                chunk_specs: list[tuple[str, int, str, str, bool]] = []
+                truncated_windows: set[str] = set()
+                win_bounds: dict[str, tuple[int, int]] = {}
+                for w_kind, w_from, w_to, w_cut in ws:
+                    if w_kind in win_bounds:
+                        prev_lo, prev_hi = win_bounds[w_kind]
+                        win_bounds[w_kind] = (min(prev_lo, w_from), max(prev_hi, w_to))
+                    else:
+                        win_bounds[w_kind] = (w_from, w_to)
+                    if w_cut:
+                        truncated_windows.add(w_kind)
+                    c_idx = 0
+                    cur_ms = w_from
+                    while cur_ms < w_to:
+                        nxt_ms = min(w_to, cur_ms + chunk_ms)
+                        if len(chunk_specs) < 12:
+                            chunk_specs.append((w_kind, c_idx, beijing_str(cur_ms), beijing_str(nxt_ms), w_cut))
+                        else:
+                            truncated_windows.add(w_kind)
+                        cur_ms = nxt_ms
+                        c_idx += 1
+                if len(chunk_specs) > 1:
+                    rendered_chunks: list[tuple[str, int, dict[str, Any]]] = []
+                    for w_kind, c_idx, s_str, e_str, _ in chunk_specs:
+                        c_spec = dict(req_spec)
+                        c_extra = dict(extra)
+                        c_extra["start_time"] = s_str
+                        c_extra["end_time"] = e_str
+                        c_spec["extra"] = c_extra
+                        rc = build_upstream_http_request(
+                            row_def,
+                            c_spec,
+                            self.secrets,
+                            base_urls=self.base_urls,
+                            city_dict=self.city_dict,
+                            page=1,
+                            require_secrets=True,
+                        )
+                        if not rc.get("ok"):
+                            return 499, {"errno": -1, "errmsg": str(rc.get("reason") or "REQUEST_UNBUILDABLE")}
+                        rendered_chunks.append((w_kind, c_idx, rc))
+                    chunk_results = await asyncio.gather(
+                        *[self._send_rendered(rc) for _, _, rc in rendered_chunks],
+                        return_exceptions=True,
+                    )
+                    win_buckets: dict[str, dict[str, Any]] = {}
+                    any_partial = bool(truncated_windows)
+                    all_traj: list[Any] = []
+                    for (w_kind, _, _), cres in zip(rendered_chunks, chunk_results):
+                        bkt = win_buckets.setdefault(w_kind, {"raw_items": [], "ok_count": 0, "fail_count": 0})
+                        if isinstance(cres, tuple) and cres[0] == 200:
+                            cbody = cres[1]
+                            arr_c: list[Any] | None = None
+                            if isinstance(cbody, list):
+                                arr_c = cbody
+                            elif isinstance(cbody, Mapping) and cbody.get("errno") in (None, 0, "0"):
+                                cd = cbody.get("data")
+                                if isinstance(cd, list):
+                                    arr_c = cd
+                                elif isinstance(cd, Mapping):
+                                    for ka in ("driverTraj", "traj", "points", "list"):
+                                        if isinstance(cd.get(ka), list):
+                                            arr_c = cd[ka]
+                                            break
+                            if arr_c is not None:
+                                bkt["ok_count"] += 1
+                                bkt["raw_items"].extend(arr_c)
+                                all_traj.extend(arr_c)
+                            else:
+                                bkt["fail_count"] += 1
+                                any_partial = True
+                        else:
+                            bkt["fail_count"] += 1
+                            any_partial = True
+                    windows_out: dict[str, Any] = {}
+                    for w_kind, bkt in win_buckets.items():
+                        raw_items_w = bkt["raw_items"]
+                        if bkt["fail_count"] > 0:
+                            w_st = "PARTIAL" if bkt["ok_count"] > 0 else "FAILED"
+                        elif w_kind in truncated_windows:
+                            w_st = "TRUNCATED"
+                        else:
+                            w_st = "OK" if raw_items_w else "EMPTY"
+                        bounds_w = win_bounds.get(w_kind)
+                        windows_out[w_kind] = {
+                            "status": w_st,
+                            "n_raw": len(raw_items_w),
+                            "raw_items": raw_items_w,
+                            **(
+                                {"from_ms": bounds_w[0], "to_ms": bounds_w[1]}
+                                if bounds_w is not None
+                                else {}
+                            ),
+                        }
+                    for tw in truncated_windows:
+                        windows_out.setdefault(tw, {"status": "TRUNCATED", "n_raw": 0, "raw_items": []})
+                    return 200, {
+                        "errno": 0,
+                        "data": {
+                            "driverTraj": all_traj,
+                            "_windows": windows_out,
+                            "_track_partial": any_partial,
+                        },
+                    }
 
         rendered = build_upstream_http_request(
             row_def,
