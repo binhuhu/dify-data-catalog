@@ -3,7 +3,7 @@ identity:
   name: data_catalog
   label:
     en_US: Data Catalog & Fact Fabric Service
-    zh_Hans: 主数据关系表与统一取数底座服务 1.2
+    zh_Hans: 主数据关系表与统一取数底座服务 1.2.1
   description:
     en_US: Zero-DB relational master-data & native async Capability/Fact Fabric execution service over Dify native storage.
     zh_Hans: 零外部数据库、基于 Dify 原生持久化存储的 14 张主数据关系表与统一异步事实取数内核服务。
