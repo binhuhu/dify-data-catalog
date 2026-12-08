@@ -1,4 +1,4 @@
-"""Full CRUD + Read-Only SQLite + Idempotency HTTP Master Data Service Endpoint for brianhu/data_catalog 1.2.0."""
+"""Full CRUD + Read-Only SQLite + Idempotency HTTP Master Data Service Endpoint for brianhu/data_catalog 1.2.1."""
 
 from __future__ import annotations
 
