@@ -492,7 +492,7 @@ from dify_plugin.errors.tool import ToolProviderCredentialValidationError
 r = PluginRegistration(DifyPluginEnv())
 assert r.configuration.author == "brianhu", r.configuration.author
 assert r.configuration.name == "data_catalog", r.configuration.name
-assert r.configuration.version == "1.2.0", r.configuration.version
+assert r.configuration.version == "1.2.1", r.configuration.version
 c = r.tools_configuration[0]
 assert [t.identity.name for t in c.tools] == [
     "catalog_lookup",
@@ -1097,7 +1097,7 @@ def test_all_13_master_tables_readme_manifest_seed_agreement():
     manifest = yaml.safe_load((ROOT / "manifest.yaml").read_text(encoding="utf-8"))
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert str(manifest["version"]) == "1.2.0"
+    assert str(manifest["version"]) == "1.2.1"
     assert seed["table_count"] == 14
     assert len(seed["tables"]) == 14
 
