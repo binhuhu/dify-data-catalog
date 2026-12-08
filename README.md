@@ -1,4 +1,4 @@
-# `brianhu/data_catalog` 1.2.0 — Dify 原生主数据关系表与统一事实取数底座服务
+# `brianhu/data_catalog` 1.2.1 — Dify 原生主数据关系表与统一事实取数底座服务
 
 零外部数据库、100% 直跑 Dify 原生 1 GiB 持久化存储的结构化关系表与参考主数据服务（与纯策略引擎 `brianhu/dmn_core` 1.1.4 彻底物理拆解）。
 
@@ -45,8 +45,15 @@
 ## 打包命令
 
 ```bash
-dify plugin package . -o brianhu-data_catalog-1.2.0.difypkg
+dify plugin package . -o brianhu-data_catalog-1.2.1.difypkg
 ```
+
+## 1.2.1 修订
+
+- **快照池防污染与多维键隔离（`P0-A1` / `P0-A2`）**：`_network_fetch()` 入缓存前始终抽取完整 `info_defs` 并随缓存保存 `OWNER_MISMATCH` 冲突记录，在 `pool.get_or_fetch` 返回后再按 `requested_infos` 投影深拷贝副本；`_snapshot_key` 纳入 `(storage_scope, bundle_id, subject_ref, cid, cutoff_at, anchor_ref, sha256(targets, query_params, order_ctx))`，同时兼容 `query_params` 与 `params`，消除投影污染与同城搜索碰撞。
+- **业务单号免误脱敏精准 PII 防护（`P0-A3`）**：将无差别的 `\d{11,}` 脱敏收敛为字段语义感知 + 显式 PII 字段（手机/证件/银行卡/`pii_mask_tail`）与自由文本手机号（`1[3-9]\d{9}`）/18 位身份证号（`\d{17}[\dXx]`）精准脱敏，确保 11–19 位业务单号/批次号/预估 ID/流水号零误损。
+- **`LOCATE` / `定位查询调用.v1` / `omni-sidebar` 100% 协议同构（`P0-A4` / `P0-A5` / `P0-A6` / `P1-1`）**：对齐 `source.capability_id`（`order.list` / `coupon.list` 等）与 `via`、`HISTORY_UNKNOWN` / `KEY_MISSING` 缺口、严格三态 `anchor.status`（`FOUND | NOT_OWNED | UNKNOWN`）、`row.times` 与布尔 `after_cutoff`、实例级 `row.label`、`passenger.account.growth` 唯一 `g-...` `id_ref`、`R02`/`R04`/`R09` 关系边、`sha256:` 摘要前缀、500 行上限与 `read.complete`、完整 `driver.track_points` 分段轨迹与 4 项 `TRIP_FACTS` 距离/上车点事实，以及按 JS UTF-16 code units 安全边界计数的 `result_parts` 分片。
+- **Gevent 友好的后台原生线程并发与韧性加固（`P1-2` / `P1-3` / `P2-3`）**：`tools_dispatch.py` 改用原生 OS 守护线程运行 `asyncio` 事件循环并配合 gevent 协作等待以激活跨请求 Singleflight 并发，补齐 45s 超时结构化降级包、`OrderedDict` 真 LRU 连接池淘汰、早退 `sys.*` 注入、订单 `product` 透传、内置 371 城开城字典与单次 JSON 序列化。
 
 ## 1.2.0 修订
 
