@@ -3,5 +3,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 tests/
+scripts/
+seeds/
 *.pyc
 .DS_Store

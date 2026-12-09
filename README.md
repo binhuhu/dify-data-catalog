@@ -1,10 +1,10 @@
-# `brianhu/data_catalog` 1.2.1 — Dify 原生主数据关系表与统一事实取数底座服务
+# `brianhu/data_catalog` 1.2.3 — Dify 原生主数据关系表与统一事实取数底座服务
 
 零外部数据库、100% 直跑 Dify 原生 1 GiB 持久化存储的结构化关系表与参考主数据服务（与纯策略引擎 `brianhu/dmn_core` 1.1.4 彻底物理拆解）。
 
-## 承接的数据域（14 张标准主数据关系表 + 独立幂等守卫）
+## 承接的数据域（16 张标准主数据关系表 + 独立幂等守卫）
 
-- **14 张标准主数据与关系表**（强 Schema & 唯一索引校验、原子快照、按主键增改删行 & 1 秒回滚，完整种子见 `seeds/master_catalog_v1.json`）：
+- **16 张标准主数据与关系表**（强 Schema & 唯一索引校验、原子快照、按主键增改删行 & 1 秒回滚，完整种子见 `seeds/master_catalog_v1.json`）：
   1. `scene_intent`（场景与意图定义主表）
   2. `intent_type_dict`（标准意图类型字典表）
   3. `product_business_mode`（品类 → 业务模式映射表）
@@ -19,6 +19,8 @@
   12. `user_tag_catalog`（客群与司乘画像标签目录主表）
   13. `user_tag_enum_values`（画像标签枚举值与风控/权益档位表）
   14. `city_pricing_opening_catalog`（全国 371 城 × 13 大出行品类实时开城矩阵与默认定价基准表）
+  15. `info_catalog`（全局原始信息主表，PK=`info_id`：打平独立收口全量 896 项唯一原始信息、19 项多源映射与稀疏空值/三态归一契约，供各场景 `solution.search.info` 显性引入）
+  16. `fact_catalog`（全局基础事实主表，PK=`fact_id`：严格限定为纯客观基础事实——状态码归一、存在性断言与干净原值直通，严禁混入带阈值/定档的 Feature 特征判断，供各场景 `solution.info.fact` 显性引入）
 - **运行时 Issue 唯一性守卫（`catalog_unique_guard`）**：
   - 独立分键存储 `cat:v1:uniq:<namespace>:<sha256(key)>`（不混入主数据大表快照），支持 `CHECK / CLAIM / RELEASE` 与 TTL 窗口；
   - 单进程互斥、跨副本尽力幂等（`BEST_EFFORT_KV_IDEMPOTENCY`）；适合无后端库阶段的试点与中低量级闭环，未来切外部 PG/Redis 仅替换底层 Adapter。
