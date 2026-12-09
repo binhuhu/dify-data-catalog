@@ -403,11 +403,13 @@ def sql_query(
 def build_reference_snapshot(
     store: CatalogStore, *, bundle_id: str | None = None
 ) -> dict[str, Any]:
-    """Export a compact read-only reference_snapshot directly consumable by brianhu/dmn_core 1.0.0 VALIDATE/PUBLISH."""
+    """Export a compact read-only reference_snapshot directly consumable by brianhu/dmn_core VALIDATE/PUBLISH."""
     listing = store.list_tables(bundle_id=bundle_id)
     avail = {t["table"] for t in listing["tables"]}
     capabilities: dict[str, list[str]] = {}
     scenes: list[str] = []
+    infos_snap: dict[str, dict[str, Any]] = {}
+    facts_snap: dict[str, dict[str, Any]] = {}
 
     if "capability_catalog" in avail:
         cap_doc = store.load_table(
@@ -425,6 +427,37 @@ def build_reference_snapshot(
                 if isinstance(r.get("info_id"), str) and r["info_id"]:
                     capabilities[cid].append(r["info_id"])
 
+    if "info_catalog" in avail:
+        info_doc = store.load_table(
+            "info_catalog", bundle_id=listing["bundle_id"]
+        )["doc"]
+        for r in info_doc["rows"]:
+            iid = r.get("info_id")
+            if isinstance(iid, str) and iid:
+                infos_snap[iid] = {
+                    "type": r.get("value_type") or "string",
+                    "unit": r.get("unit"),
+                    "ontology_object": r.get("ontology_object"),
+                    "primary_capability_id": r.get("primary_capability_id"),
+                    "null_policy": r.get("null_policy") or "STRICT_THREE_VALUE",
+                }
+
+    if "fact_catalog" in avail:
+        fact_doc = store.load_table(
+            "fact_catalog", bundle_id=listing["bundle_id"]
+        )["doc"]
+        for r in fact_doc["rows"]:
+            fid = r.get("fact_id")
+            if isinstance(fid, str) and fid:
+                facts_snap[fid] = {
+                    "fact_kind": r.get("fact_kind") or "PASSTHROUGH",
+                    "type": r.get("value_type") or "string",
+                    "unit": r.get("unit"),
+                    "allowed_values": list(r.get("allowed_values") or []),
+                    "upstream_info_ids": list(r.get("upstream_info_ids") or []),
+                    "null_policy": r.get("null_policy") or "STRICT_THREE_VALUE",
+                }
+
     for sname in ("scene_intent", "scene_topic"):
         if sname in avail:
             sdoc = store.load_table(sname, bundle_id=listing["bundle_id"])["doc"]
@@ -433,11 +466,17 @@ def build_reference_snapshot(
                 if isinstance(sid, str) and sid and sid not in scenes:
                     scenes.append(sid)
 
+    snap_body: dict[str, Any] = {
+        "capabilities": capabilities,
+        "scenes": sorted(scenes),
+    }
+    if infos_snap:
+        snap_body["infos"] = infos_snap
+    if facts_snap:
+        snap_body["facts"] = facts_snap
+
     return {
         "status": "SUCCEEDED",
         "bundle_id": listing["bundle_id"],
-        "reference_snapshot": {
-            "capabilities": capabilities,
-            "scenes": sorted(scenes),
-        },
+        "reference_snapshot": snap_body,
     }

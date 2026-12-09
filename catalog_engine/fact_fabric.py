@@ -28,6 +28,7 @@ import time
 from typing import Any
 
 from catalog_engine.city_dict_371 import BUNDLED_371_CITY_DICT
+from catalog_engine.fact_value_labels import FactValueLabels
 
 CN_TZ = timezone(timedelta(hours=8))
 LETTERS = "abcdefghij"
@@ -377,6 +378,30 @@ def _load_normalizers_v2() -> tuple[Callable[..., Any] | None, Callable[..., Any
         return preprocess_upstream_response, extract_foreign_keys_from_rows, project_derived_order_facts
     except Exception:  # noqa: BLE001
         return None, None, None
+
+
+def _code_norm(v: Any) -> str | None:
+    """Canonical text of a code for set membership: bools as true/false, integral floats as ints, strings stripped."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() else str(v)
+    s = str(v).strip()
+    return s.lower() if s.lower() in ("true", "false") else (s or None)
+
+
+def _code_sets_boolean(quality: str, val: Any, true_values: Any, false_values: Any) -> dict[str, Any]:
+    """Strict three-valued membership: declared true code -> True, declared false code -> False, else UNKNOWN."""
+    key = _code_norm(val) if quality == "KNOWN" else None
+    if key is None:
+        return {"quality": "UNKNOWN", "value": None}
+    if key in {_code_norm(x) for x in (true_values or [])}:
+        return {"quality": "KNOWN", "value": True}
+    if key in {_code_norm(x) for x in (false_values or [])}:
+        return {"quality": "KNOWN", "value": False}
+    return {"quality": "UNKNOWN", "value": None, "reason": "CODE_NOT_DECLARED"}
 
 
 def encode_ref(raw: Any, prefix: str) -> str | None:
@@ -1176,8 +1201,12 @@ class FactFabricKernel:
         bundle_id: str = "cat_000078_db9c3777",
         content_sha256: str = "",
         city_opening_rows: list[dict[str, Any]] | None = None,
+        info_catalog_rows: list[dict[str, Any]] | None = None,
+        fact_catalog_rows: list[dict[str, Any]] | None = None,
         snapshot_pool: EphemeralFactSnapshotPool | None = None,
         storage_scope: str = "default",
+        value_label_rows: list[dict[str, Any]] | None = None,
+        value_label_binding_rows: list[dict[str, Any]] | None = None,
     ) -> None:
         self.bundle_id = bundle_id
         self.storage_scope = str(storage_scope or "default")
@@ -1202,6 +1231,23 @@ class FactFabricKernel:
                 entry.update(r)
                 merged_city_dict[area_i] = entry
         self.city_dict: dict[int, dict[str, Any]] = merged_city_dict
+        self.info_catalog: dict[str, dict[str, Any]] = {
+            str(r["info_id"]): r
+            for r in (info_catalog_rows or [])
+            if isinstance(r, dict) and r.get("info_id")
+        }
+        self.fact_catalog: dict[str, dict[str, Any]] = {
+            str(r["fact_id"]): r
+            for r in (fact_catalog_rows or [])
+            if isinstance(r, dict) and r.get("fact_id")
+        }
+        # Code -> Chinese labels owned by the catalog (fact_value_label_catalog / _binding); sent as `fact_labels`
+        # next to each row's raw `facts`, which stay untouched.
+        self.value_labels = FactValueLabels(
+            value_label_rows,
+            value_label_binding_rows,
+            {"city_pricing_opening_catalog": list(self.city_dict.values())},
+        )
         # Pre-index INVALIDATES reverse map: handle_capability_id -> set(query_capability_id)
         self.handle_invalidations: dict[str, set[str]] = {}
         for cid, row in self.caps.items():
@@ -1211,6 +1257,147 @@ class FactFabricKernel:
                 clean_h = raw_h.split(":", 1)[1] if raw_h.startswith("ACTION_RECEIPT:") else raw_h
                 self.handle_invalidations.setdefault(clean_h, set()).add(cid)
                 self.handle_invalidations.setdefault(raw_h, set()).add(cid)
+
+    def evaluate_basic_facts(
+        self,
+        raw_infos: dict[str, Any],
+        *,
+        fact_ids: list[str] | None = None,
+        request_ctx: dict[str, Any] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Deterministically evaluate explicitly imported basic facts (`fact_catalog`) with strict 3-value `UNKNOWN` semantics."""
+        targets = fact_ids if fact_ids is not None else list(self.fact_catalog.keys())
+        req = request_ctx or {}
+        out: dict[str, dict[str, Any]] = {}
+
+        def _extract_info(ik: str) -> tuple[str, Any]:
+            if ik not in raw_infos:
+                return ("UNKNOWN", None)
+            entry = raw_infos[ik]
+            if isinstance(entry, dict) and "quality" in entry:
+                q = str(entry.get("quality") or "UNKNOWN")
+                return ("KNOWN", entry.get("value")) if q == "KNOWN" else ("UNKNOWN", None)
+            if entry is None:
+                return ("UNKNOWN", None)
+            return ("KNOWN", entry)
+
+        for fid in targets:
+            spec_row = self.fact_catalog.get(fid)
+            if not spec_row:
+                out[fid] = {"quality": "UNKNOWN", "value": None, "reason": "FACT_UNREGISTERED"}
+                continue
+            dspec = spec_row.get("derivation_spec") or {}
+            mode = str(dspec.get("mode") or "PASSTHROUGH")
+
+            if mode == "PASSTHROUGH":
+                src = str(dspec.get("source_info") or fid)
+                q, val = _extract_info(src)
+                out[fid] = {"quality": q, "value": val if q == "KNOWN" else None}
+            elif mode == "REQUEST_KEY_KNOWN":
+                rk = str(dspec.get("request_key") or "object.id")
+                rv = req.get(rk)
+                if isinstance(rv, dict) and "quality" in rv:
+                    known = rv.get("quality") == "KNOWN" and str(rv.get("value") or "").strip() != ""
+                else:
+                    known = rv is not None and str(rv).strip() != ""
+                out[fid] = {"quality": "KNOWN", "value": bool(known)}
+            elif mode == "REQUEST_OBJECT_KIND_KNOWN":
+                want_kind = str(dspec.get("object_kind") or "")
+                rk_kind = req.get("object.kind")
+                rk_id = req.get("object.id")
+                k_val = rk_kind.get("value") if isinstance(rk_kind, dict) else rk_kind
+                i_val = rk_id.get("value") if isinstance(rk_id, dict) else rk_id
+                matched = str(k_val or "") == want_kind and i_val is not None and str(i_val).strip() != ""
+                out[fid] = {"quality": "KNOWN", "value": bool(matched)}
+            elif mode == "CODE_MAP":
+                src = str(dspec.get("source_info") or "")
+                q, val = _extract_info(src)
+                if q != "KNOWN":
+                    out[fid] = {"quality": "UNKNOWN", "value": None}
+                else:
+                    cmap = dspec.get("code_map") or {}
+                    mapped = cmap.get(str(val), dspec.get("unmapped_value"))
+                    out[fid] = {"quality": "KNOWN" if mapped is not None else "UNKNOWN", "value": mapped}
+            elif mode == "IN_SET_BOOLEAN":
+                # Codes in true_values -> True, in false_values -> False, any other code -> UNKNOWN (never a silent False).
+                src = str(dspec.get("source_info") or "")
+                q, val = _extract_info(src)
+                out[fid] = _code_sets_boolean(q, val, dspec.get("true_values"), dspec.get("false_values"))
+            elif mode == "EQ_VALUE_BOOLEAN":
+                src = str(dspec.get("source_info") or "")
+                q, val = _extract_info(src)
+                tgt = dspec.get("target_value")
+                if dspec.get("other_values_false"):
+                    if q != "KNOWN" or _code_norm(val) is None:
+                        out[fid] = {"quality": "UNKNOWN", "value": None}
+                    else:
+                        out[fid] = {"quality": "KNOWN", "value": _code_norm(val) == _code_norm(tgt)}
+                else:
+                    out[fid] = _code_sets_boolean(q, val, [tgt], dspec.get("false_values"))
+            elif mode == "PASSTHROUGH_BOOLEAN":
+                src = str(dspec.get("source_info") or "")
+                q, val = _extract_info(src)
+                out[fid] = _code_sets_boolean(q, val, [True, 1, "true"], [False, 0, "false"])
+            elif mode == "PRIORITY_CODE_BOOLEAN":
+                # First source whose code is declared (true or false) decides; undeclared codes fall through; none -> UNKNOWN.
+                srcs = dspec.get("sources")
+                if not srcs:
+                    srcs = [
+                        {"info_id": x, "true_values": dspec.get("true_values"), "false_values": dspec.get("false_values")}
+                        for x in (dspec.get("source_priority") or [])
+                    ]
+                resolved: dict[str, Any] = {"quality": "UNKNOWN", "value": None}
+                for sdef in srcs:
+                    q, val = _extract_info(str(sdef.get("info_id") or ""))
+                    r = _code_sets_boolean(q, val, sdef.get("true_values"), sdef.get("false_values"))
+                    if r["quality"] == "KNOWN":
+                        resolved = r
+                        break
+                out[fid] = resolved
+            elif mode == "TRUTHY_CODE_BOOLEAN":
+                src = str(dspec.get("source_info") or "")
+                q, val = _extract_info(src)
+                if q != "KNOWN":
+                    out[fid] = {"quality": "UNKNOWN", "value": None}
+                else:
+                    tset = {str(x).lower() for x in (dspec.get("true_values") or [True, 1, "1", "true"])}
+                    fset = {str(x).lower() for x in (dspec.get("false_values") or [False, 0, "0", "false"])}
+                    sv = str(val).lower()
+                    if sv in tset:
+                        out[fid] = {"quality": "KNOWN", "value": True}
+                    elif sv in fset:
+                        out[fid] = {"quality": "KNOWN", "value": False}
+                    else:
+                        out[fid] = {"quality": "UNKNOWN", "value": None}
+            elif mode in ("GT_ZERO_BOOLEAN", "NE_ZERO_BOOLEAN"):
+                src = str(dspec.get("source_info") or "")
+                q, val = _extract_info(src)
+                try:
+                    num = float(val) if q == "KNOWN" and not isinstance(val, bool) else None
+                except (TypeError, ValueError):
+                    num = None
+                if num is None:
+                    out[fid] = {"quality": "UNKNOWN", "value": None}
+                else:
+                    out[fid] = {"quality": "KNOWN", "value": (num > 0 if mode == "GT_ZERO_BOOLEAN" else num != 0)}
+            elif mode == "NE_SENTINEL_BOOLEAN":
+                src = str(dspec.get("source_info") or "")
+                q, val = _extract_info(src)
+                if q != "KNOWN":
+                    out[fid] = {"quality": "UNKNOWN", "value": None}
+                else:
+                    sentinels = {str(x) for x in (dspec.get("empty_sentinels") or ["NONE", ""])}
+                    out[fid] = {"quality": "KNOWN", "value": str(val) not in sentinels}
+            elif mode == "NON_EMPTY_ARRAY_BOOLEAN":
+                src = str(dspec.get("source_info") or "")
+                q, val = _extract_info(src)
+                if q != "KNOWN" or not isinstance(val, list):
+                    out[fid] = {"quality": "UNKNOWN", "value": None}
+                else:
+                    out[fid] = {"quality": "KNOWN", "value": len(val) > 0}
+            else:
+                out[fid] = {"quality": "UNKNOWN", "value": None}
+        return out
 
     def evict_on_write_handle(
         self,
@@ -2219,9 +2406,8 @@ class FactFabricKernel:
                     ok_spec = call.get("ok") or {}
                     if isinstance(ok_spec, dict) and ok_spec.get("path"):
                         ok_val = extract_dot_path(parsed, ".".join(ok_spec["path"]))
-                        benign_empty = (
-                            (cid == "passenger.orders.list" and ok_val in (102, "102"))
-                            or (cid == "passenger.order.bill" and ok_val in (80100, "80100", 80501, "80501"))
+                        benign_empty = bool(
+                            cid == "passenger.orders.list" and ok_val in (102, "102")
                         )
                         if not benign_empty and ok_val not in (ok_spec.get("values") or [0, "0"]):
                             return self._failed_section(
@@ -2781,7 +2967,7 @@ class FactFabricKernel:
         await asyncio.gather(*tasks.values())
 
         for cid in asked:
-            sections[cid] = self._strip_internal_fields(tasks[cid].result())
+            sections[cid] = self.value_labels.annotate_section(self._strip_internal_fields(tasks[cid].result()))
 
         # Emit HISTORY_UNKNOWN for non-empty `passenger.coupons.list` and PARTIAL_LIST gaps for incomplete lists
         for cid, sec in sections.items():

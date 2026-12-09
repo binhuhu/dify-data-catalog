@@ -21,7 +21,8 @@ import math
 import re
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
+import uuid
 
 import httpx
 
@@ -50,6 +51,7 @@ WHITELISTED_GATEWAY_HOSTS: frozenset[str] = frozenset(
         "100.69.238.11:8000",
         "100.69.238.44:8000",
         "100.69.238.59:8000",
+        "100.69.238.81:8000",
         "10.88.128.40:8000",
         "10.88.128.16:8000",
         "10.65.128.50:8000",
@@ -1156,6 +1158,21 @@ def build_upstream_http_request(
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).replace('"@@LQ_UID@@"', uid_str)
+        elif builder == "SCINVOICE_ORDER_DETAIL":
+            oid = str(iv.get("order_id") or "")
+            if not re.fullmatch(r"[0-9]{5,31}", oid):
+                raise RequestUnbuildableError("VALUE_ORDERID")
+            pid_s = str(iv.get("passenger_id") or "")
+            if pid_s.isdigit() and PASSPORT_BIT < int(pid_s) < (PASSPORT_BIT << 1):
+                pid_s = str(int(pid_s) - PASSPORT_BIT)
+            if not _PID_15_RE.fullmatch(pid_s):
+                raise RequestUnbuildableError("VALUE_PASSENGER_ID")
+            url = f"{base_url}{path_rest}{post_qs}"
+            body_str = json.dumps(
+                {"orderId": oid, "passengerId": pid_s},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         else:
             b_spec = dict(rq.get("body") or {})
             if page_param:
@@ -1169,7 +1186,7 @@ def build_upstream_http_request(
     headers: dict[str, str] = {
         "Content-Type": (
             "application/x-www-form-urlencoded"
-            if (auth == "FORM_NONE" or builder == "FORM")
+            if (auth in ("FORM_NONE", "SCINVOICE_EASTERLY_FORM") or builder == "FORM")
             else "application/json"
         )
     }
@@ -1209,6 +1226,25 @@ def build_upstream_http_request(
             return {"ok": False, "reason": "SECRET_MISSING:REFUND_SIGN_KEY"}
         if body_str:
             body_str = sign_easterly_body(body_str, r_key or "SANDBOX_REFUND_KEY", eff_now_ms)
+    elif auth == "SCINVOICE_EASTERLY_FORM":
+        r_key = _get_secret(secrets, "REFUND_SIGN_KEY")
+        if require_secrets and not r_key:
+            return {"ok": False, "reason": "SECRET_MISSING:REFUND_SIGN_KEY"}
+        data_str = body_str or "{}"
+        ts_sec = int(eff_now_ms // 1000)
+        nonce_val = str(uuid.uuid4())
+        rk = (r_key or "SANDBOX_REFUND_KEY").strip()
+        raw_sign = f"{rk}&data={data_str}&from=easterly&nonce={nonce_val}&timestamp={ts_sec}"
+        sig_upper = _md5_hex(_md5_hex(raw_sign)).upper()
+        body_str = urlencode(
+            {
+                "data": data_str,
+                "from": "easterly",
+                "nonce": nonce_val,
+                "timestamp": str(ts_sec),
+                "sign": sig_upper,
+            }
+        )
     elif auth == "DIBOT_SIGN":
         d_key = _get_secret(secrets, "DIBOT_SIGN_KEY")
         if require_secrets and not d_key:

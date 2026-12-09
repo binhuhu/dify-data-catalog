@@ -936,8 +936,134 @@ def _parse_plutus_strategies(src0: Any, prefer_day_type: int = 1, prefer_combo: 
     return len(merged), merged
 
 
+def _classify_fee_detail_buckets(
+    fdi: Any,
+    *,
+    cross_city_cent_fallback: Any = None,
+) -> dict[str, float] | None:
+    """Classify `fee_detail_info` (from `passenger.order.bill` or `bill.pricing_detail`)
+    into 5 mutually-exclusive invoice buckets (yuan, 2 decimal places):
+      - highway_yuan
+      - park_yuan
+      - bridge_yuan
+      - cross_city_yuan (standalone, excluded from agent_fee_total_yuan)
+      - agent_fee_total_yuan (= highway + park + bridge + other driver-collected surcharges)
+    Returns `None` when `fdi` is missing/empty so callers emit `UNKNOWN` rather than `0`.
+    """
+    entries: list[tuple[str, str, float]] = []
+    if isinstance(fdi, Mapping) and len(fdi) > 0:
+        for raw_k, raw_v in fdi.items():
+            k = str(raw_k or "").strip().lower()
+            nm = ""
+            amt_raw: Any = raw_v
+            if isinstance(raw_v, Mapping):
+                nm = str(raw_v.get("name") or raw_v.get("title") or raw_v.get("label") or "").strip()
+                amt_raw = (
+                    raw_v.get("money")
+                    if raw_v.get("money") is not None
+                    else (raw_v.get("fee") if raw_v.get("fee") is not None else raw_v.get("amount"))
+                )
+            if amt_raw is None or isinstance(amt_raw, bool):
+                continue
+            try:
+                val = float(str(amt_raw).strip())
+            except (ValueError, TypeError):
+                continue
+            if math.isfinite(val):
+                entries.append((k, nm, val))
+    elif isinstance(fdi, list) and len(fdi) > 0:
+        for it in fdi:
+            if not isinstance(it, Mapping):
+                continue
+            k = str(it.get("key") or it.get("type") or it.get("code") or "").strip().lower()
+            nm = str(it.get("name") or it.get("title") or it.get("label") or "").strip()
+            amt_raw = (
+                it.get("money")
+                if it.get("money") is not None
+                else (it.get("fee") if it.get("fee") is not None else it.get("amount"))
+            )
+            if amt_raw is None or isinstance(amt_raw, bool):
+                continue
+            try:
+                val = float(str(amt_raw).strip())
+            except (ValueError, TypeError):
+                continue
+            if math.isfinite(val):
+                entries.append((k, nm, val))
+    if not entries:
+        return None
+
+    hw = pk = br = cc = oa = 0.0
+    for k, nm, val in entries:
+        if val <= 0:
+            continue
+        if ("cross_city" in k or "crosscity" in k) or ("跨城" in nm):
+            cc += val
+        elif ("park" in k) or ("停车" in nm):
+            pk += val
+        elif ("highway" in k or "expressway" in k) or nm.startswith("高速"):
+            hw += val
+        elif ("bridge" in k) or any(w in nm for w in ("路桥", "过桥", "过路")):
+            br += val
+        elif k in (
+            "other_fee",
+            "agent_fee",
+            "proxy_fee",
+            "return_fee",
+            "empty_return_fee",
+            "driver_add_fee",
+            "additional_fee",
+            "toll_fee",
+        ) or any(w in nm for w in ("代收", "其他附加", "手填返程", "司机附加", "通行费")):
+            oa += val
+
+    if cc == 0.0 and cross_city_cent_fallback not in (None, "", False):
+        cc_cent = _safe_int(cross_city_cent_fallback, 0)
+        if cc_cent > 0:
+            cc = round(cc_cent / 100.0, 2)
+
+    return {
+        "highway_yuan": round(hw, 2),
+        "park_yuan": round(pk, 2),
+        "bridge_yuan": round(br, 2),
+        "cross_city_yuan": round(cc, 2),
+        "agent_fee_total_yuan": round(hw + pk + br + oa, 2),
+    }
+
+
+def _enrich_pricing_detail_root(src: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(src)
+    bi0 = out.get("bill_info")
+    if not isinstance(bi0, Mapping):
+        return out
+    bi = dict(bi0)
+    buckets = _classify_fee_detail_buckets(
+        bi.get("fee_detail_info"),
+        cross_city_cent_fallback=bi.get("cross_city_fee"),
+    )
+    if buckets is not None:
+        bi["pricing_highway_yuan"] = buckets["highway_yuan"]
+        bi["pricing_park_yuan"] = buckets["park_yuan"]
+        bi["pricing_bridge_yuan"] = buckets["bridge_yuan"]
+        bi["pricing_cross_city_yuan"] = buckets["cross_city_yuan"]
+        bi["pricing_agent_fee_total_yuan"] = buckets["agent_fee_total_yuan"]
+    out["bill_info"] = bi
+    return out
+
+
 def _enrich_bill_root(src: Mapping[str, Any]) -> dict[str, Any]:
     out = dict(src)
+    pb = dict(out.get("passenger_bill") if isinstance(out.get("passenger_bill"), Mapping) else {})
+    pb["dynamic_discount_fee"] = _safe_int(pb.get("dynamic_discount_fee"), 0)
+    buckets = _classify_fee_detail_buckets(pb.get("fee_detail_info"))
+    if buckets is not None:
+        pb["fee_highway_yuan"] = buckets["highway_yuan"]
+        pb["fee_park_yuan"] = buckets["park_yuan"]
+        pb["fee_bridge_yuan"] = buckets["bridge_yuan"]
+        pb["fee_cross_city_yuan"] = buckets["cross_city_yuan"]
+        pb["fee_agent_fee_total_yuan"] = buckets["agent_fee_total_yuan"]
+    out["passenger_bill"] = pb
+
     p0 = out.get("passenger_pay_result")
     if not isinstance(p0, Mapping):
         return out
@@ -952,20 +1078,41 @@ def _enrich_bill_root(src: Mapping[str, Any]) -> dict[str, Any]:
 
     _add_cid(p.get("deduct_coupon_id"))
     _add_cid(p.get("coupon_id"))
-    for item in p.get("pay_details") or []:
+    pay_details = p.get("pay_details")
+    for item in pay_details or []:
         if isinstance(item, Mapping):
             _add_cid(item.get("coupon_id") or item.get("deduct_id"))
 
     ch_names: list[str] = [
         x for x in str(p.get("discount_channel_names") or "").split("、") if x
     ]
-    for item in p.get("pay_details") or []:
+    for item in pay_details or []:
         if not isinstance(item, Mapping):
             continue
         cn = _scalar_text(item.get("channel_name"))
         cost_num = _safe_int(item.get("cost"), 0)
         if cn and cost_num >= 0 and not _CASH_CH_RE.search(cn) and cn not in ch_names:
             ch_names.append(cn)
+
+    if isinstance(pay_details, list):
+        tc_fen = pw_fen = 0
+        has_tc = has_pw = 0
+        for item in pay_details:
+            if not isinstance(item, Mapping):
+                continue
+            ch_raw = item.get("channel") if item.get("channel") is not None else item.get("channel_id")
+            ch_int = _safe_int(ch_raw, -1)
+            c_fen = max(0, _safe_int(item.get("cost"), 0))
+            if ch_int == 123:
+                has_tc = 1
+                tc_fen += c_fen
+            elif ch_int == 2001:
+                has_pw = 1
+                pw_fen += c_fen
+        p["has_travel_card"] = has_tc
+        p["travel_card_deduct_yuan"] = round(tc_fen / 100.0, 2)
+        p["has_prepaid_wallet"] = has_pw
+        p["prepaid_wallet_deduct_yuan"] = round(pw_fen / 100.0, 2)
 
     non_cpn = p.get("non_coupon_promotion_cost")
     if not isinstance(non_cpn, (int, float)):
@@ -974,12 +1121,9 @@ def _enrich_bill_root(src: Mapping[str, Any]) -> dict[str, Any]:
         coup_pay = _safe_int(p.get("coupon_pay"), 0)
         non_cpn = max(0, promo_fee - coup_pay) if promo_fee >= 0 else 0
 
-    pb = dict(out.get("passenger_bill") if isinstance(out.get("passenger_bill"), Mapping) else {})
-    pb["dynamic_discount_fee"] = _safe_int(pb.get("dynamic_discount_fee"), 0)
     p["deduct_coupon_id"] = ",".join(cids)
     p["discount_channel_names"] = "、".join(ch_names)[:80]
     p["non_coupon_promotion_cost"] = non_cpn
-    out["passenger_bill"] = pb
     out["passenger_pay_result"] = p
     return out
 
@@ -1098,29 +1242,103 @@ def _enrich_batch_root(src0: Any) -> Any:
     }
 
 
+def _apollo_invoice_status_cn(st_num: int) -> str:
+    if st_num in (0, 11):
+        return "待开票"
+    if st_num == 10:
+        return "待推送"
+    if st_num == 12:
+        return "已开票"
+    if st_num in (13, 17, 18, 19):
+        return "待退票"
+    if st_num == 14:
+        return "已退票"
+    if st_num == 24:
+        return "已发送行程单"
+    if st_num == 25:
+        return "待认证"
+    if st_num in (26, 27):
+        return "退票失败"
+    return "状态未知"
+
+
+def _apollo_invoice_status_en(st_num: int) -> str:
+    if st_num in (0, 11):
+        return "PENDING_ISSUE"
+    if st_num == 10:
+        return "PENDING_PUSH"
+    if st_num == 12:
+        return "ISSUED"
+    if st_num in (13, 17, 18, 19):
+        return "PENDING_REFUND_TICKET"
+    if st_num == 14:
+        return "REFUNDED_TICKET"
+    if st_num == 24:
+        return "TRIP_SLIP_SENT"
+    if st_num == 25:
+        return "PENDING_AUTH"
+    if st_num in (26, 27):
+        return "REFUND_TICKET_FAILED"
+    return f"STATUS_{st_num}"
+
+
+_TRAVEL_CARD_CH_RE = re.compile(r"出行卡|次卡|套餐|畅行卡|省钱卡|权益卡")
+
+
 def _enrich_refund_detail_root(src0: Any, empty_pay: bool, *, pure_af02: bool) -> dict[str, Any]:
     u = dict(src0) if isinstance(src0, Mapping) else {}
     basic = [x for x in (u.get("basic_fee_pay_info") or []) if isinstance(x, Mapping)]
     addl = [x for x in (u.get("additional_fee_pay_info") or []) if isinstance(x, Mapping)]
-    all_items = [
-        (x["items"] if isinstance(x.get("items"), Mapping) else x)
-        for x in (basic + addl)
-    ]
+    basic_items = [(x["items"] if isinstance(x.get("items"), Mapping) else x) for x in basic]
+    addl_items = [(x["items"] if isinstance(x.get("items"), Mapping) else x) for x in addl]
+    all_items = basic_items + addl_items
     paid_fen = cash_paid_fen = ref_fen = cash_ref_fen = rem_fen = ref_lines = 0
+    inv_paid_fen = inv_ref_fen = 0
+    basic_ref_fen = addl_ref_fen = basic_cash_paid_fen = addl_cash_paid_fen = 0
+    has_travel_card = False
     chs: list[str] = []
+    for it in basic_items:
+        if not isinstance(it, Mapping):
+            continue
+        c = max(0, _safe_int(it.get("cost"), 0))
+        rf = max(0, _safe_int(it.get("refund_cost"), 0))
+        ch_id = _safe_int(it.get("channel") if it.get("channel") is not None else it.get("channel_id"), -1)
+        cn = _scalar_text(it.get("channel_name"))
+        non_cash = bool(ch_id == 110 or (cn and _COUPON_CH_RE.search(cn)))
+        if not non_cash:
+            basic_ref_fen += rf
+            basic_cash_paid_fen += c
+    for it in addl_items:
+        if not isinstance(it, Mapping):
+            continue
+        c = max(0, _safe_int(it.get("cost"), 0))
+        rf = max(0, _safe_int(it.get("refund_cost"), 0))
+        ch_id = _safe_int(it.get("channel") if it.get("channel") is not None else it.get("channel_id"), -1)
+        cn = _scalar_text(it.get("channel_name"))
+        non_cash = bool(ch_id == 110 or (cn and _COUPON_CH_RE.search(cn)))
+        if not non_cash:
+            addl_ref_fen += rf
+            addl_cash_paid_fen += c
     for it in all_items:
         if not isinstance(it, Mapping):
             continue
         c = max(0, _safe_int(it.get("cost"), 0))
         rf = max(0, _safe_int(it.get("refund_cost"), 0))
         rm = max(0, _safe_int(it.get("remain_cost"), 0))
+        ch_id = _safe_int(it.get("channel") if it.get("channel") is not None else it.get("channel_id"), -1)
         cn = _scalar_text(it.get("channel_name"))
-        non_cash = bool(cn and _COUPON_CH_RE.search(cn))
+        is_tc = bool(ch_id == 123 or (cn and _TRAVEL_CARD_CH_RE.search(cn)))
+        if is_tc:
+            has_travel_card = True
+        non_cash = bool(ch_id == 110 or (cn and _COUPON_CH_RE.search(cn)))
         paid_fen += c
         ref_fen += rf
         if not non_cash:
             cash_paid_fen += c
             cash_ref_fen += rf
+            if not is_tc:
+                inv_paid_fen += c
+                inv_ref_fen += rf
         if str(it.get("can_refund")) == "1" or it.get("can_refund") is True:
             rem_fen += rm
         if rf > 0:
@@ -1167,80 +1385,109 @@ def _enrich_refund_detail_root(src0: Any, empty_pay: bool, *, pure_af02: bool) -
         "paid_total_yuan": round(cash_paid_fen) / 100.0,
         "refunded_amount_yuan": round(ref_fen) / 100.0,
         "refundable_remain_yuan": round(rem_fen) / 100.0,
-        "invoiceable_net_yuan": round(max(0, cash_paid_fen - cash_ref_fen)) / 100.0,
+        "invoiceable_net_yuan": round(max(0, inv_paid_fen - inv_ref_fen)) / 100.0,
+        "basic_refunded_yuan": round(basic_ref_fen) / 100.0,
+        "additional_refunded_yuan": round(addl_ref_fen) / 100.0,
+        "has_basic_refund": basic_ref_fen > 0,
+        "has_additional_refund": addl_ref_fen > 0,
+        "basic_paid_yuan": round(basic_cash_paid_fen) / 100.0,
+        "additional_paid_yuan": round(addl_cash_paid_fen) / 100.0,
+        "has_travel_card_pay": has_travel_card,
         "refunded_lines_count": ref_lines,
         "channels_summary": ch_sum,
         "progress_status": prog,
     }
 
 
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        try:
+            f = float(s)
+            return int(f) if f.is_integer() else None
+        except (TypeError, ValueError):
+            return None
+
+
 def _enrich_invoice_order_detail_root(src0: Any, empty_order: bool, *, pure_af02: bool) -> dict[str, Any]:
     u = src0 if isinstance(src0, Mapping) else {}
-    st_num = -1 if empty_order else _safe_int(u.get("invoiceStatus"), 0)
-    pro_num = -1 if empty_order else _safe_int(u.get("orderInvoicePro"), 0)
-    tt = 0 if empty_order else _safe_int(u.get("titleType"), 0)
-    app_raw = None if empty_order else _scalar_text(u.get("applicationId"))
+    eff_empty = bool(empty_order or u.get("_empty_invoice_order"))
+    st_num: int | None = -1 if eff_empty else _opt_int(u.get("invoiceStatus"))
+    pro_num: int | None = -1 if eff_empty else _opt_int(u.get("orderInvoicePro"))
+    tt = 0 if eff_empty else _safe_int(u.get("titleType"), 0)
+    app_raw = None if eff_empty else _scalar_text(u.get("applicationId"))
     lock_raw = u.get("lockOrderStatus") if u.get("lockOrderStatus") is not None else u.get("isLocked")
 
+    st_desc: str | None
     if pure_af02:
         st_desc = (
             "NO_INVOICE_RECORD"
-            if empty_order
-            else (
-                "ISSUED"
-                if st_num == 12
-                else "PROCESSING"
-                if st_num in (10, 11, 25)
-                else "VOID_OR_RED_FLUSHED"
-                if st_num in (14, 24)
-                else "PENDING"
-                if st_num == 0
-                else f"STATUS_{st_num}"
-            )
+            if eff_empty
+            else (_apollo_invoice_status_en(st_num) if st_num is not None else None)
         )
-        tt_label = "NONE" if empty_order else ("ENTERPRISE" if tt == 1 else ("PERSONAL" if tt == 2 else "NONE"))
+        tt_label = "NONE" if eff_empty else ("ENTERPRISE" if tt == 1 else ("PERSONAL" if tt == 2 else "NONE"))
     else:
+        raw_desc = _scalar_text(u.get("invoiceStatusDesc"))
         st_desc = (
             "无可开票记录"
-            if empty_order
+            if eff_empty
             else (
-                _scalar_text(u.get("invoiceStatusDesc"))
-                or (
-                    "已开票"
-                    if st_num == 12
-                    else "开票处理中"
-                    if st_num in (10, 11, 25)
-                    else "已作废冲红"
-                    if st_num in (14, 24)
-                    else "待开票"
-                    if st_num == 0
-                    else "状态未知"
-                )
+                (raw_desc or (_apollo_invoice_status_cn(st_num) if st_num is not None else ""))[:24] or None
             )
-        )[:24]
-        tt_label = "未登记抬头" if empty_order else ("企业单位抬头" if tt == 1 else ("个人抬头" if tt == 2 else "未登记抬头"))
+        )
+        tt_label = "未登记抬头" if eff_empty else ("企业单位抬头" if tt == 1 else ("个人抬头" if tt == 2 else "未登记抬头"))
 
-    return {
-        "orderType": "NONE" if (empty_order and pure_af02) else (_scalar_text(u.get("orderType")) or "RIDE")[:24],
-        "orderInvoicePro": pro_num,
-        "invoiceStatus": st_num,
-        "invoiceStatusDesc": st_desc,
-        "isReceipt": 0 if empty_order else _safe_int(u.get("isReceipt"), 0),
-        "applyTime": "" if empty_order else _clean_invoice_time(u.get("applyTime")),
-        "invoiceTime": "" if empty_order else _clean_invoice_time(u.get("invoiceTime")),
-        "discardNumber": 0 if empty_order else max(0, _safe_int(u.get("discardNumber"), 0)),
-        "invoiceAmount": 0 if empty_order else round(float(u.get("invoiceAmount") or 0) * 100) / 100.0,
-        "lockOrderStatus": 0 if empty_order else _safe_int(lock_raw, 0),
-        "remarks": "" if empty_order else (_scalar_text(u.get("remarks") or u.get("remark")) or "")[:48],
+    out: dict[str, Any] = {
+        "orderType": "NONE" if (eff_empty and pure_af02) else (_scalar_text(u.get("orderType")) or "RIDE")[:24],
+        "isReceipt": 0 if eff_empty else _safe_int(u.get("isReceipt"), 0),
+        "applyTime": "" if eff_empty else _clean_invoice_time(u.get("applyTime")),
+        "invoiceTime": "" if eff_empty else _clean_invoice_time(u.get("invoiceTime")),
+        "discardNumber": 0 if eff_empty else max(0, _safe_int(u.get("discardNumber"), 0)),
+        "invoiceAmount": 0 if eff_empty else round(float(u.get("invoiceAmount") or 0) * 100) / 100.0,
+        "lockOrderStatus": 0 if eff_empty else _safe_int(lock_raw, 0),
+        "remarks": (
+            ""
+            if eff_empty
+            else (
+                "；".join(
+                    s_rm
+                    for x_rm in u.get("remarks")
+                    if (
+                        s_rm := _scalar_text(
+                            x_rm.get("remark") if isinstance(x_rm, Mapping) else x_rm
+                        )
+                    )
+                )[:80]
+                if isinstance(u.get("remarks"), list)
+                else (_scalar_text(u.get("remarks") or u.get("remark")) or "")[:80]
+            )
+        ),
         # `application_tail` format preserved ("尾号...") for parity with `invoice.application_id`
         "application_tail": f"尾号{app_raw[-6:]}" if (app_raw and app_raw != "0") else "无申请号",
-        "taxCompany": "" if empty_order else (_scalar_text(u.get("taxCompany")) or "")[:40],
+        "taxCompany": "" if eff_empty else (_scalar_text(u.get("taxCompany")) or "")[:40],
         "title_type_label": tt_label,
-        "sendEmail": False if empty_order else bool(u.get("sendEmail")),
+        "sendEmail": False if eff_empty else bool(u.get("sendEmail")),
         "titleType": tt,
-        "trip": False if empty_order else bool(u.get("trip")),
-        "has_einvoice_pdf": False if empty_order else bool(_scalar_text(u.get("giftKey"))),
+        "trip": False if eff_empty else bool(u.get("trip")),
+        "has_einvoice_pdf": False if eff_empty else bool(_scalar_text(u.get("giftKey"))),
     }
+    if eff_empty:
+        out["_empty_invoice_order"] = True
+    if pro_num is not None:
+        out["orderInvoicePro"] = pro_num
+    if st_num is not None:
+        out["invoiceStatus"] = st_num
+    if st_desc is not None:
+        out["invoiceStatusDesc"] = st_desc
+    return out
 
 
 def _enrich_dibot_history_row(x: Mapping[str, Any], *, pure_af02: bool) -> dict[str, Any]:
@@ -1252,12 +1499,9 @@ def _enrich_dibot_history_row(x: Mapping[str, Any], *, pure_af02: bool) -> dict[
     ]
     st_num = _safe_int(x.get("invoiceStatus"), 0)
     st_desc = (
-        ("ISSUED" if st_num == 12 else "PROCESSING" if st_num in (10, 11, 25) else "VOIDED" if st_num in (14, 24) else "PENDING")
+        _apollo_invoice_status_en(st_num)
         if pure_af02
-        else (
-            _scalar_text(x.get("invoiceStatusDesc"))
-            or ("已开票" if st_num == 12 else "开票处理中" if st_num in (10, 11, 25) else "已作废冲红" if st_num in (14, 24) else "待开票")
-        )[:24]
+        else (_scalar_text(x.get("invoiceStatusDesc")) or _apollo_invoice_status_cn(st_num))[:24]
     )
     return {
         **x,
@@ -1868,14 +2112,14 @@ def _enrich_by_normalizer(
     if norm == "PREMIER_LUXURY_MEMBER":
         m = d.get("member") if isinstance(d.get("member"), Mapping) else {}
         return {
-            "final_level": _safe_int(m.get("final_level"), 0),
+            "final_level": _opt_int(m.get("final_level")),
             "final_level_name": str(m.get("final_level_name") or "DEFAULT")[:32],
-            "natural_level": _safe_int(m.get("natural_level"), 0),
+            "natural_level": _opt_int(m.get("natural_level")),
             "natural_display_name": str(m.get("natural_display_name") or "")[:32],
             "natural_expire_at": str(m.get("natural_expire_at") or "")[:24],
             "premier_mileage": str(m.get("premier_mileage") or "0")[:24],
             "luxury_mileage": str(m.get("luxury_mileage") or "0")[:24],
-            "identity_type": _safe_int(m.get("identity_type"), 0),
+            "identity_type": _opt_int(m.get("identity_type")),
         }
 
     if norm == "ZHUANCHE_PLUS_MEMBER":
@@ -1895,7 +2139,7 @@ def _enrich_by_normalizer(
         err_msg = str(d.get("msg") or "").strip()
         invalid = len(err_msg) > 0
         return {
-            "is_map_issue": -1 if invalid else _safe_int(d.get("is_map_issue"), 0),
+            "is_map_issue": -1 if invalid else _opt_int(d.get("is_map_issue")),
             "class_en": "DATA_UNAVAILABLE" if invalid else str(d.get("class_en") or "")[:40],
             "class_zh": "DATA_UNAVAILABLE" if invalid else str(d.get("class_zh") or "")[:40],
             "data_valid": not invalid,
@@ -1955,7 +2199,7 @@ def _enrich_by_normalizer(
         }
 
     if norm == "EVIDENCE_GRANT_STATUS":
-        gs = _safe_int(d.get("order_grant_status"), 0)
+        gs = _opt_int(d.get("order_grant_status"))
         hv, hvd = bool(d.get("order_has_voice")), bool(d.get("order_has_video"))
         return {
             "order_grant_status": gs,
@@ -1978,13 +2222,13 @@ def _enrich_by_normalizer(
         }
 
     if norm == "STUDENT_VERIFY":
-        st_code = _safe_int(d.get("edu_verify_status"), 0)
-        verified = st_code in (2, 3)
+        st_code = _opt_int(d.get("edu_verify_status"))
+        verified = None if st_code is None else st_code in (2, 3)
         return {
             "edu_verify_status": st_code,
             "is_verified_student": verified,
             "verify_time": str(d.get("verify_time") or "")[:24],
-            "student_status_label": "VERIFIED" if verified else f"UNVERIFIED_{st_code}",
+            "student_status_label": "UNKNOWN" if st_code is None else ("VERIFIED" if verified else f"UNVERIFIED_{st_code}"),
         }
 
     if norm == "SECURITY_CASES_SUMMARY":
@@ -2109,7 +2353,7 @@ def _enrich_by_normalizer(
     if norm == "U_CHARTER_ORDER_DETAIL":
         v2 = d["order_detail_v2"]["order_info"] if (isinstance(d.get("order_detail_v2"), Mapping) and isinstance(d["order_detail_v2"].get("order_info"), Mapping)) else d
         ok = not d.get("_empty") and ("order_status" in v2 or "status" in v2)
-        st = _safe_int(v2.get("order_status") if v2.get("order_status") is not None else v2.get("status"), 0) if ok else -1
+        st = _opt_int(v2.get("order_status") if v2.get("order_status") is not None else v2.get("status")) if ok else -1
         return {"found": ok, "order_status": st, "detail_summary": f"STATUS_{st}" if ok else "NOT_FOUND"}
 
     if norm == "U_DAIJIA_ORDER_DETAIL":
@@ -2261,9 +2505,9 @@ def _enrich_by_normalizer(
 
     if norm == "U_GOVERNANCE_COMPLETED":
         return {
-            "status": _safe_int(d.get("status"), 0),
-            "passenger_duty": _safe_int(d.get("passenger_duty"), -1),
-            "driver_duty": _safe_int(d.get("driver_duty"), -1),
+            "status": _opt_int(d.get("status")),
+            "passenger_duty": _opt_int(d.get("passenger_duty")),
+            "driver_duty": _opt_int(d.get("driver_duty")),
             "description": _s_str(d.get("description") or "LOADED", 140),
         }
 
@@ -2277,8 +2521,8 @@ def _enrich_by_normalizer(
 
     if norm == "U_KEEL_WORKSHEET_INFO":
         return {
-            "process_state": _safe_int(d.get("process_state"), 0),
-            "customer_type": _safe_int(d.get("customer_type"), 0),
+            "process_state": _opt_int(d.get("process_state")),
+            "customer_type": _opt_int(d.get("customer_type")),
             "channel": _safe_int(d.get("channel"), 0),
             "dict_id": _safe_int(d.get("dict_id"), 0),
             "level": _safe_int(d.get("level"), 0),
@@ -2339,9 +2583,9 @@ def _enrich_by_normalizer(
 
     if norm == "U_TAXI_DRIVER_JUDGE":
         return {
-            "zhili_accept": _safe_int(d.get("zhiliAccept"), 0),
-            "driver_duty": _safe_int(d.get("zhiliDriverDuty"), 0),
-            "driver_result": _safe_int(d.get("zhiliDriverResult"), 0),
+            "zhili_accept": _opt_int(d.get("zhiliAccept")),
+            "driver_duty": _opt_int(d.get("zhiliDriverDuty")),
+            "driver_result": _opt_int(d.get("zhiliDriverResult")),
         }
 
     if norm == "U_DRIVER_BAD_BEHAVIOR":
@@ -2350,8 +2594,9 @@ def _enrich_by_normalizer(
         return {"has_bad_behavior": bid > 0 or len(desc) > 0, "bad_behavior_id": bid, "bad_behavior_desc": desc or "NONE"}
 
     if norm == "U_FEEDBACK_BAN_STATUS":
-        st = _safe_int(d.get("ban_status"), 0)
-        return {"ban_status": st, "is_banned": st == 1 or d.get("isBanned") is True}
+        st = _opt_int(d.get("ban_status"))
+        banned = True if (st == 1 or d.get("isBanned") is True) else (None if st is None and d.get("isBanned") is None else False)
+        return {"ban_status": st, "is_banned": banned}
 
     if norm == "U_EASTERLY_LISTEN_GRANT":
         hr = any(_safe_int(d.get(k), 0) == 1 for k in ("whether_exists_recording_file", "whether_exists_recording_beatles_driver", "whether_exists_recording_beatles_passenger"))
@@ -2677,22 +2922,60 @@ def preprocess_upstream_response(
         parsed = project_order_gateway_response(parsed, subject_digits=subject_digits)
     elif cid == "driver.track_points":
         return normalize_driver_track_response(parsed, order_ctx=order_ctx)
+    elif cid == "invoice.order_eligibility" or auth == "SCINVOICE_EASTERLY_FORM":
+        if not isinstance(parsed, Mapping):
+            return False, "BAD_JSON_SHAPE", parsed
+        if "errCode" in parsed and parsed.get("errCode") not in (None, 0, "0"):
+            return False, f"UPSTREAM_ERRCODE:{str(parsed.get('errCode'))[:24]}", parsed
+        inner_el = (
+            parsed.get("value")
+            if isinstance(parsed.get("value"), Mapping) and parsed.get("errCode") in (0, "0")
+            else parsed
+        )
+        if not isinstance(inner_el, Mapping):
+            return False, "BAD_JSON_SHAPE", parsed
+        st_el = inner_el.get("status")
+        if st_el not in (0, "0"):
+            return False, f"UPSTREAM_STATUS:{str(st_el)[:24]}", parsed
+        d_el = inner_el.get("data")
+        if not isinstance(d_el, Mapping) or len(d_el) == 0:
+            return False, "EMPTY_DATA_SHELL", parsed
+        clean_el: dict[str, Any] = {}
+        pro_el = _opt_int(d_el.get("orderInvoicePro"))
+        if pro_el is not None:
+            clean_el["orderInvoicePro"] = pro_el
+        pay_raw = d_el.get("payAmount")
+        if pay_raw is not None and not isinstance(pay_raw, bool) and str(pay_raw).strip() != "":
+            try:
+                pf = float(str(pay_raw).strip())
+                if math.isfinite(pf):
+                    clean_el["payAmount"] = round(pf * 100.0) / 100.0
+            except (TypeError, ValueError):
+                pass
+        lck_el = _opt_int(d_el.get("isLocked"))
+        if lck_el is not None:
+            clean_el["isLocked"] = lck_el
+        if not clean_el:
+            return False, "EMPTY_ELIGIBILITY_FIELDS", parsed
+        return True, None, {"status": 0, "data": clean_el}
 
     # 3) Benign empty `errno` envelope conversions (`DIBOT_SIGN`, `EASTERLY_SIGN`, marketing, `U_*`)
     if isinstance(parsed, Mapping):
         errno_val = parsed.get("errno")
         errmsg_str = str(parsed.get("errmsg") or parsed.get("msg") or "")
         if auth == "DIBOT_SIGN":
+            _dibot_deterministic_empty = bool(
+                _safe_int(errno_val, 0) == 100002
+                or re.search(r"无发票|无开票记录|开票记录不存在|发票记录不存在|发票信息为空", errmsg_str)
+            )
             if norm.startswith("U_"):
-                if errno_val not in (0, "0") and parsed.get("data") is None and (
-                    _safe_int(errno_val, 0) == 100002 or re.search(r"无发票|不存在|为空|OTHER_SERVICE", errmsg_str)
-                ):
+                if errno_val not in (0, "0") and parsed.get("data") is None and _dibot_deterministic_empty:
                     parsed = {"errno": 0, "errmsg": errmsg_str, "data": {"_empty": True}}
             elif shape == "object":
                 if (
                     errno_val not in (0, "0")
                     and parsed.get("data") is None
-                    and (_safe_int(errno_val, 0) == 100002 or re.search(r"无发票|不存在|为空|OTHER_SERVICE", errmsg_str))
+                    and _dibot_deterministic_empty
                 ) or (errno_val in (0, "0") and not isinstance(parsed.get("data"), Mapping)):
                     if norm == "COUPON_ORDER_USABILITY":
                         parsed = {"errno": 0, "data": {"usable": False, "isUsable": False, "reason": "NO_USABLE_COUPON"}}
@@ -2783,6 +3066,8 @@ def preprocess_upstream_response(
         enriched = src0
         if cid == "passenger.order.bill" and isinstance(src0, Mapping):
             enriched = _enrich_bill_root(src0)
+        elif cid == "bill.pricing_detail" and isinstance(src0, Mapping):
+            enriched = _enrich_pricing_detail_root(src0)
         elif norm:
             enriched = _enrich_by_normalizer(
                 norm,
@@ -2810,6 +3095,52 @@ def preprocess_upstream_response(
             "passenger.level.maintain_tasks",
         ):
             enriched = _enrich_special_member_root(cid, src0, pure_af02=pure_af02)
+        elif cid == "enterprise.member_detail":
+            arr = parsed.get("data") if isinstance(parsed.get("data"), list) else (
+                src0.get("data") if isinstance(src0, Mapping) and isinstance(src0.get("data"), list) else []
+            )
+            valid_items = [x for x in arr if isinstance(x, Mapping)]
+            enriched = {
+                "is_admin": any(bool(x.get("is_admin") or x.get("role") in (1, "1", "admin", "ADMIN")) for x in valid_items),
+                "has_auth_binding": len(valid_items) > 0,
+                "auth_bind_count": len(valid_items),
+            }
+        elif cid == "enterprise.order_settle":
+            if parsed.get("errno") in (1021, "1021") or not isinstance(src0, Mapping) or src0.get("_empty"):
+                enriched = {
+                    "type": 0,
+                    "status": 0,
+                    "company_id": "",
+                    "pay_account_id": "",
+                    "has_esp_account": False,
+                }
+            else:
+                has_acct = bool(src0.get("pay_account_id") or src0.get("company_id"))
+                enriched = {
+                    "type": _safe_int(src0.get("type"), 0),
+                    "status": _safe_int(src0.get("status"), 0),
+                    "company_id": str(src0.get("company_id") or ""),
+                    "pay_account_id": str(src0.get("pay_account_id") or ""),
+                    "has_esp_account": has_acct,
+                }
+        elif cid == "enterprise.invoice_balance":
+            res_m = src0 if isinstance(src0, Mapping) and not src0.get("_empty") else (
+                parsed.get("result") if isinstance(parsed.get("result"), Mapping) else {}
+            )
+            raw_amt = res_m.get("validInvoiceAmount")
+            if raw_amt is None:
+                raw_amt = res_m.get("refundableAmount")
+            try:
+                amt = float(raw_amt) if raw_amt is not None else 0.0
+            except (TypeError, ValueError):
+                amt = 0.0
+            enriched = {
+                "validInvoiceAmount": amt,
+                "hasValidBalance": amt > 0.0,
+            }
+        elif cid == "risk.device_abnormal_light":
+            code_val = _opt_int(src0.get("code") if isinstance(src0, Mapping) else None)
+            enriched = {"code": code_val}
 
         if root_path:
             _set_path(parsed, root_path, enriched)

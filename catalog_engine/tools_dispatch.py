@@ -88,6 +88,7 @@ _SHARED_SNAPSHOT_POOL = EphemeralFactSnapshotPool(
 _CACHED_KERNEL_ENTRY: tuple[str, str, str, FactFabricKernel] | None = None
 _CACHED_TRANSPORTS: OrderedDict[tuple[str, str], Any] = OrderedDict()
 _DEFAULT_SEED_FILE = Path(__file__).resolve().parents[1] / "seeds" / "master_catalog_v1.json"
+_VALUE_LABEL_SEED_FILE = Path(__file__).resolve().parents[1] / "seeds" / "fact_value_label_catalog_v1.json"
 
 _ADMIN_WRITE_OPS = {
     "TABLE_UPSERT",
@@ -636,6 +637,10 @@ def _get_or_build_fabric_kernel(
     store_scope = store._sid if store is not None else "seed_fallback"
     loaded_cap: dict[str, Any] | None = None
     city_rows: list[dict[str, Any]] = []
+    info_rows: list[dict[str, Any]] = []
+    fact_rows: list[dict[str, Any]] = []
+    label_rows: list[dict[str, Any]] = []
+    binding_rows: list[dict[str, Any]] = []
     bundle_id = "cat_000078_db9c3777"
     cap_sha = ""
 
@@ -658,6 +663,18 @@ def _get_or_build_fabric_kernel(
                 if "city_pricing_opening_catalog" in tbl_map:
                     city_doc = store.load_table("city_pricing_opening_catalog", bundle_id=bundle_id)
                     city_rows = list((city_doc.get("doc") or {}).get("rows") or [])
+                if "info_catalog" in tbl_map:
+                    info_doc = store.load_table("info_catalog", bundle_id=bundle_id)
+                    info_rows = list((info_doc.get("doc") or {}).get("rows") or [])
+                if "fact_catalog" in tbl_map:
+                    fact_doc = store.load_table("fact_catalog", bundle_id=bundle_id)
+                    fact_rows = list((fact_doc.get("doc") or {}).get("rows") or [])
+                if "fact_value_label_catalog" in tbl_map:
+                    lab_doc = store.load_table("fact_value_label_catalog", bundle_id=bundle_id)
+                    label_rows = list((lab_doc.get("doc") or {}).get("rows") or [])
+                if "fact_value_label_binding" in tbl_map:
+                    bind_doc = store.load_table("fact_value_label_binding", bundle_id=bundle_id)
+                    binding_rows = list((bind_doc.get("doc") or {}).get("rows") or [])
         except CatalogError:
             loaded_cap = None
 
@@ -681,6 +698,15 @@ def _get_or_build_fabric_kernel(
         by_t = {t["table"]: t for t in (seed_doc.get("tables") or []) if isinstance(t, dict) and t.get("table")}
         cap_rows = list((by_t.get("capability_catalog") or {}).get("rows") or [])
         city_rows = list((by_t.get("city_pricing_opening_catalog") or {}).get("rows") or [])
+        info_rows = list((by_t.get("info_catalog") or {}).get("rows") or [])
+        fact_rows = list((by_t.get("fact_catalog") or {}).get("rows") or [])
+        label_rows = list((by_t.get("fact_value_label_catalog") or {}).get("rows") or [])
+        binding_rows = list((by_t.get("fact_value_label_binding") or {}).get("rows") or [])
+        if not label_rows and _VALUE_LABEL_SEED_FILE.is_file():
+            lab_pack = json.loads(_VALUE_LABEL_SEED_FILE.read_text(encoding="utf-8"))
+            lab_by_t = {t["table"]: t for t in (lab_pack.get("tables") or []) if isinstance(t, dict) and t.get("table")}
+            label_rows = list((lab_by_t.get("fact_value_label_catalog") or {}).get("rows") or [])
+            binding_rows = list((lab_by_t.get("fact_value_label_binding") or {}).get("rows") or [])
         bundle_id = "seed_fallback"
         cap_sha = hashlib.sha256(
             json.dumps(cap_rows, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -691,8 +717,12 @@ def _get_or_build_fabric_kernel(
         bundle_id=bundle_id if bundle_id != "seed_fallback" else "cat_000078_seed0000",
         content_sha256=cap_sha,
         city_opening_rows=city_rows,
+        info_catalog_rows=info_rows,
+        fact_catalog_rows=fact_rows,
         snapshot_pool=_SHARED_SNAPSHOT_POOL,
         storage_scope=store_scope,
+        value_label_rows=label_rows,
+        value_label_binding_rows=binding_rows,
     )
     with _FABRIC_LOCK:
         _CACHED_KERNEL_ENTRY = (store_scope, bundle_id, cap_sha, kernel)
